@@ -1,0 +1,375 @@
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+
+const rawFetch = globalThis.fetch;
+const previous = "2024-01-01T00:00:00.000Z";
+const put = (path, value) => writeFile(path, JSON.stringify(value));
+const disk = async (path) => JSON.parse(await readFile(path, "utf8"));
+
+function scholars(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    label: "Person " + (i + 1), subscriptionId: "openalex:A" + (i + 1),
+    openAlexIds: ["A" + (i + 1)], followedAt: previous, trackingStatus: "verified",
+  }));
+}
+
+// The scheduler, worker, API and file transactions run in a fresh portable copy.
+// Only synthetic process results are available. There is no command fallback.
+function adapters(root, settings) {
+  const os = {
+    task: "current", denied: false, cancel: false, keychainDenied: false,
+    failSettings: false, mail: 0, keychainDeletes: 0, unexpected: [], commands: [],
+    homedir: () => root,
+    async rename(source, destination) {
+      if (os.failSettings && destination === settings) {
+        os.failSettings = false;
+        throw Object.assign(new Error("Synthetic settings write failure"), { code: "ENOSPC" });
+      }
+      return rename(source, destination);
+    },
+    execFile(command, args, options, done) {
+      const script = basename(args[args.indexOf("-File") + 1] || "");
+      os.commands.push(script);
+      const json = (value) => done(null, JSON.stringify(value), "");
+      const fail = (detail) => done(new Error(detail), "", detail);
+      if (command === "powershell.exe" && script === "inspect-windows-reminder.ps1") {
+        if (os.denied) return fail("Access is denied");
+        return json({
+          status: os.task, installed: os.task === "current",
+          definitionValid: ["current", "disabled"].includes(os.task),
+          reasonCodes: os.task === "stale" ? ["working-directory"] : [],
+        });
+      }
+      if (command === "powershell.exe" && script === "unregister-windows-reminder.ps1") {
+        if (os.cancel) return fail("ANTHROPOLOGY_CANTEEN_SCHEDULER_ELEVATION_CANCELLED");
+        os.task = "missing";
+        return json({ status: "missing", installed: false });
+      }
+      if (command === "powershell.exe" && script === "register-windows-reminder.ps1" && args.includes("Restore")) {
+        os.task = os.originalTask;
+        return json({ status: "restored" });
+      }
+      os.unexpected.push([command, script]);
+      return fail("Blocked unexpected system command");
+    },
+    spawn(command, args) {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = { end(input) {
+        const finish = (result, error) => {
+          if (result) child.stdout.emit("data", Buffer.from(result));
+          if (error) child.stderr.emit("data", Buffer.from(error));
+          child.emit("close", error ? 1 : 0);
+        };
+        if (command === "powershell.exe" && args.includes("unprotect") && ["TEST_ONLY", "NEW_TEST_ONLY"].includes(input)) {
+          return finish("synthetic");
+        }
+        if (command === "powershell.exe" && args.includes("protect") && input === "fake-replacement") {
+          return finish("NEW_TEST_ONLY");
+        }
+        if (basename(command) === "anthropology-canteen-keychain" && args[0] === "delete") {
+          os.keychainDeletes++;
+          return finish("", os.keychainDenied ? "Keychain operation failed: -25293" : "");
+        }
+        os.unexpected.push([command, args[0]]);
+        return finish("", "Unexpected credential helper blocked");
+      } };
+      return child;
+    },
+    sendMail() {
+      os.mail++;
+      throw new Error("No mail permitted");
+    },
+  };
+  return os;
+}
+
+async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
+  const sandbox = await mkdtemp(join(tmpdir(), "canteen-lifecycle-"));
+  const root = join(sandbox, "current");
+  const data = join(root, "data");
+  const primary = join(data, "anthropology-canteen-data.json");
+  const settings = join(data, "anthropology-canteen-settings.json");
+  const os = adapters(root, settings);
+  const prefix = pathToFileURL(root).href + "/";
+  const load = (file) => import(prefix + file);
+  const clients = [];
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input.url || input);
+    calls.push(url);
+    if (!provider) throw new Error("No provider expected");
+    return provider(url);
+  });
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith(prefix)) {
+        if (["node:child_process", "child_process", "node:os", "os", "./reminder-mail.mjs"].includes(specifier)) {
+          return { shortCircuit: true, url: prefix + "adapters.mjs" };
+        }
+        if (specifier === "node:fs/promises" && context.parentURL !== prefix + "files.mjs") {
+          return { shortCircuit: true, url: prefix + "files.mjs" };
+        }
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      const result = next(url, context);
+      if (url.startsWith(prefix) && /\/(portable-server|reminder-\w+)\.mjs/.test(url)) {
+        // Scope the platform to the copied modules; never change the host process.
+        const inject = 'const process = Object.create(globalThis.process, {platform: {value: "' + platform + '"}, env: {value: {}}});\n';
+        return { ...result, source: inject + Buffer.from(result.source).toString("utf8") };
+      }
+      return result;
+    },
+  });
+  t.after(async () => {
+    for (const server of clients) await new Promise((resolve) => server.close(resolve));
+    hooks.deregister();
+    await rm(sandbox, { recursive: true, force: true });
+    assert.deepEqual(os.unexpected, []);
+    assert.equal(os.mail, 0);
+    if (!provider) assert.equal(calls.length, 0);
+  });
+
+  await mkdir(data, { recursive: true });
+  await mkdir(join(root, "tools"));
+  await mkdir(join(root, "runtime"));
+  for (const file of ["runtime/node.exe", "tools/inspect-windows-reminder.ps1"]) {
+    await writeFile(join(root, file), "fixture");
+  }
+  for (const name of ["portable-server.mjs", "reminder-scheduler.mjs", "reminder-utils.mjs", "reminder-worker.mjs"]) {
+    await copyFile(new URL("../../" + name, import.meta.url), join(root, name));
+  }
+  await put(join(root, "package.json"), { type: "module" });
+  await writeFile(join(root, "adapters.mjs"), `
+    export const fixture = {};
+    export const execFile = (...args) => fixture.execFile(...args);
+    export const spawn = (...args) => fixture.spawn(...args);
+    export const homedir = () => fixture.homedir();
+    export const renderDigest = () => ({});
+    export const sendMail = () => fixture.sendMail();
+  `);
+  await writeFile(join(root, "files.mjs"), `
+    export * from "node:fs/promises";
+    import {fixture} from "./adapters.mjs";
+    export const rename = (...args) => fixture.rename(...args);
+  `);
+  Object.assign((await load("adapters.mjs")).fixture, os);
+  if (provider) {
+    await cp(new URL("../../dist/server", import.meta.url), join(root, "dist/server"), { recursive: true });
+  } else {
+    await mkdir(join(root, "dist/server"), { recursive: true });
+    await writeFile(join(root, "dist/server/index.js"), 'export default {fetch(){throw Error("Unexpected route")}};');
+  }
+  const utils = await load("reminder-utils.mjs");
+  const api = await load("portable-server.mjs");
+  const worker = await load("reminder-worker.mjs");
+  const local = api.emptyLocalData();
+  local.subscriptions.scholar = scholars(count);
+  local.feed = { items: [], source: "live", updatedAt: previous, coverage: [] };
+  await put(primary, local);
+  const config = utils.cleanReminderConfig({
+    sender: "one@example.invalid", recipient: "two@example.invalid", enabled: true,
+    schedulerPath: root, testedConfigHash: "preserve", configuredAt: previous,
+  });
+  await put(settings, { version: 3, reminders: config });
+  const secret = utils.reminderSecretFile(root);
+  if (platform === "win32") await put(secret, { version: 1, ciphertext: "TEST_ONLY" });
+  const ledger = utils.reminderStateFile(root);
+  const state = { ...utils.emptyReminderState(), lastAttemptAt: previous, lastSuccessfulCheckAt: previous, lastResult: "no-updates" };
+  await put(ledger, state);
+
+  async function client(module = api) {
+    const server = module.createAnthropologyServer();
+    clients.push(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = "http://127.0.0.1:" + server.address().port;
+    const { sessionToken } = await (await rawFetch(origin + "/api/runtime-status")).json();
+    assert.ok(sessionToken);
+    return (action, method = "POST", body) => rawFetch(origin + "/api/reminders/" + action, {
+      method, body: body && JSON.stringify(body),
+      headers: { "x-anthropology-canteen-session": sessionToken, "content-type": "application/json" },
+    });
+  }
+
+  return { os, api, utils, calls, client, root, sandbox, primary, settings, ledger, config, secret,
+    run: () => worker.runReminderOnce({ force: true }),
+    restart: async () => client(await load("portable-server.mjs?restart")) };
+}
+
+test("R01: worker cannot establish a baseline for a subscription added during lookup", async (t) => {
+  let arrive, resume;
+  const waiting = new Promise((resolve) => { arrive = resolve; });
+  const hold = new Promise((resolve) => { resume = resolve; });
+  const f = await fixture(t, { provider: async () => {
+    arrive();
+    await hold;
+    return Response.json({ results: [] });
+  } });
+  const run = f.run();
+  try {
+    await Promise.race([waiting, run.then(() => assert.fail("Worker skipped the provider"))]);
+    const subscriptions = { scholar: scholars(2), keyword: [], journal: [] };
+    await f.api.patchLocalDataFile({ subscriptions, states: { p1: { saved: true } } });
+  } finally {
+    resume();
+    await run;
+  }
+  const result = await disk(f.primary);
+  assert.equal(result.states.p1.saved, true);
+  assert.equal(result.subscriptions.scholar.length, 2);
+  assert.equal(f.calls.length, 1);
+  const ledger = await disk(f.ledger);
+  assert.notEqual(ledger.baselines["scholar:openalex:A2"]?.ready, true);
+  assert.equal(ledger.baselineComplete, false);
+  assert.equal(ledger.lastSuccessfulCheckAt, previous);
+});
+
+test("R01: actual worker baselines include the works outside the first 120 display rows", async (t) => {
+  const f = await fixture(t, { count: 15, provider: (url) => {
+    const author = /author.id:A(\d+)/.exec(url.searchParams.get("filter"))?.[1];
+    const results = Array.from({ length: 10 }, (_, i) => ({
+      id: "W" + author + i, title: "Work " + author + "/" + i, publication_date: "2026-03-02",
+      doi: "10.1000/" + author + "-" + i,
+    }));
+    return Response.json({ results });
+  } });
+  await f.run();
+  const saved = await disk(f.ledger);
+  assert.equal(saved.baselineComplete, true);
+  for (let n = 1; n <= 15; n++) {
+    assert.deepEqual(new Set(saved.baselines["scholar:openalex:A" + n].itemKeys),
+      new Set(Array.from({ length: 10 }, (_, i) => "doi:10.1000/" + n + "-" + i)));
+  }
+  assert.equal(Object.keys(saved.items).length, 150);
+});
+
+test("R03: an all-provider outage records the attempt and keeps the last good feed, success and outbox", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({}, { status: 429 }) });
+  const oldData = await readFile(f.primary);
+  const old = await disk(f.ledger);
+  old.items["doi:10.1000/pending"] = {
+    baseline: false, sentAt: "", firstSeenAt: previous,
+    article: { id: "p1", title: "Waiting", doi: "10.1000/pending",
+      matches: [{ kind: "scholar", subscriptionId: "openalex:A1", label: "Person 1" }] },
+  };
+  old.pendingDigest = { digestId: "pending", itemKeys: ["doi:10.1000/pending"], createdAt: previous };
+  await put(f.ledger, old);
+  await assert.rejects(f.run());
+  assert.ok(f.calls.length > 0);
+  const recorded = await disk(f.ledger);
+  assert.deepEqual(await readFile(f.primary), oldData);
+  assert.equal(recorded.lastSuccessfulCheckAt, previous);
+  assert.deepEqual(recorded.pendingDigest, old.pendingDigest);
+  assert.equal(recorded.items["doi:10.1000/pending"].sentAt, "");
+  assert.ok(Date.parse(recorded.lastAttemptAt) > Date.parse(previous));
+  assert.notEqual(recorded.lastResult, "no-updates");
+  assert.ok(recorded.lastError);
+});
+
+test("R03: worker stops before the provider when both copies are damaged", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await writeFile(f.ledger, "{");
+  await writeFile(f.ledger + ".backup", "[");
+  await assert.rejects(f.run());
+  assert.equal(f.calls.length, 0);
+  assert.equal(await readFile(f.ledger, "utf8"), "{");
+  assert.equal(await readFile(f.ledger + ".backup", "utf8"), "[");
+});
+
+for (const [operation, method, originalTask, body] of [
+  ["disable", "POST", "current"], ["disable", "POST", "disabled"],
+  ["config", "PUT", "current", { recipient: "changed@example.invalid" }],
+  ["credential", "DELETE", "current"],
+  ["credential", "POST", "current", { secret: "fake-replacement" }],
+]) {
+  test("R04: " + method + " " + operation + " settings failure preserves the " + originalTask + " task and saved files", async (t) => {
+    const f = await fixture(t);
+    const request = await f.client();
+    f.os.task = f.os.originalTask = originalTask;
+    const paths = [f.settings, f.ledger, f.secret];
+    const before = await Promise.all(paths.map((file) => readFile(file)));
+    f.os.failSettings = true;
+    const result = await request(operation, method, body);
+    assert.equal(result.ok, false);
+    assert.equal(f.os.failSettings, false, "test must reach the injected settings write failure");
+    assert.equal(f.os.task, originalTask);
+    assert.deepEqual(await Promise.all(paths.map((file) => readFile(file))), before);
+  });
+}
+
+for (const condition of ["stale", "denied", "cancel"]) {
+  test("R04: " + condition + " task cannot be silently removed", async (t) => {
+    const f = await fixture(t);
+    const request = await f.client();
+    if (condition === "stale") f.os.task = "stale";
+    else f.os[condition] = true;
+    const before = f.os.task;
+    const response = await request("disable");
+    assert.equal(response.ok, false);
+    assert.equal(f.os.task, before);
+    assert.equal((await disk(f.settings)).reminders.enabled, true);
+    if (condition === "cancel") assert.ok(f.os.commands.includes("unregister-windows-reminder.ps1"));
+  });
+}
+
+test("R04: disabling an owned task twice is safe and does not clear credentials or the ledger", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const secret = await readFile(f.secret);
+  const ledger = await readFile(f.ledger);
+  for (let i = 0; i < 2; i++) {
+    const result = await request("disable");
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).config.enabled, false);
+    assert.equal(f.os.task, "missing");
+    assert.deepEqual(await readFile(f.secret), secret);
+    assert.deepEqual(await readFile(f.ledger), ledger);
+  }
+});
+
+test("R05: intentional deletion is not undone by a matching old folder, even after restart", async (t) => {
+  const f = await fixture(t);
+  const older = join(f.sandbox, "previous", "data");
+  await mkdir(older, { recursive: true });
+  const sources = [];
+  for (const path of [f.primary, f.settings, f.secret, f.ledger]) {
+    const old = join(older, basename(path));
+    await copyFile(path, old);
+    sources.push([old, await readFile(old)]);
+  }
+  const backup = f.secret + ".backup";
+  await put(backup, { version: 1, ciphertext: "OLDER_BACKUP_ONLY" });
+  const before = await readFile(backup);
+  const request = await f.client();
+  assert.equal((await request("disable")).status, 200);
+  const removed = await request("credential", "DELETE");
+  assert.equal(removed.status, 200);
+  assert.equal((await removed.json()).credentialConfigured, false);
+  for (const status of [request, await f.restart()]) {
+    const result = await status("status", "GET");
+    assert.equal(result.status, 200);
+    const value = await result.json();
+    assert.equal(value.credentialConfigured, false);
+    assert.equal(value.config.enabled, false);
+    await assert.rejects(readFile(f.secret), { code: "ENOENT" });
+    assert.deepEqual(await readFile(backup), before);
+    for (const [file, bytes] of sources) assert.deepEqual(await readFile(file), bytes);
+  }
+});
+
+test("R05: simulated Keychain refusal is not reported as a successful deletion", async (t) => {
+  const f = await fixture(t, { platform: "darwin" });
+  f.os.keychainDenied = true;
+  await assert.rejects(f.utils.deleteReminderSecret(f.root, f.config));
+  assert.equal(f.os.keychainDeletes, 1);
+});

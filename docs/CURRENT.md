@@ -1,6 +1,6 @@
 # Current project snapshot
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 ## Stable product
 
@@ -21,9 +21,7 @@ Last updated: 2026-12-19
 
 ## Current work
 
-[第一阶段技术审计](audits/r1-2026-12-19/README.md)已完成，待用户审阅，未批准实施。
-隔离合成复现 6 条 P0 路径，包括超过 30 位学者的更新回写及首读失败后的清空。
-先保全资料，按[交接](handoffs/r1-audit-2026-12-19.md)复核。原目录与 main 均不作为直接实施基线。
+[审计](audits/r1-2026-12-19/README.md)已归档。用户已批准[全部 23 项修复](plans/r1-repair.md)，B0 已完成，正在 A1。见[进度](work/REPAIR.md)和[交接](handoffs/r1-repair.md)。未授权发布或修改系统任务。
 
 ## Previous release
 
