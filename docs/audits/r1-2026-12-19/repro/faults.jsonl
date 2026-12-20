@@ -1,0 +1,6 @@
+{"id":"outage","result":"学术数据刷新失败（HTTP 503）。","attempt":"2023-01-01T00:00:00Z","lastResult":"no-updates"}
+{"id":"staleWorker","saved":true,"subscriptions":2,"coverage":1,"secondReady":true}
+{"id":"disable","http":500,"installed":false,"enabled":true}
+{"id":"delete","disable":200,"remove":200,"primary":true,"backup":true,"enabled":false,"mail":0}
+{"id":"backupError","saved":2,"backupIsDirectory":true}
+{"id":"renameError","code":"EPERM","temp":1}

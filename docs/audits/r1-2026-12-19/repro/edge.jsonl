@@ -1,0 +1,32 @@
+{"id":"env","version":"159.0.4402.55","bootMs":178.7}
+{"id":"A","n":10,"j":0,"k":0,"count":10,"dom":354,"loadMs":370,"updateMs":526.5,"calls":10,"peak":4,"coverage":10,"after":[10,0,0],"reread":10,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:03检查对象：关注的学者和期刊已完成检查：10 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。"}
+{"id":"A","n":30,"j":20,"k":30,"count":80,"dom":1084,"loadMs":207.6,"updateMs":221.7,"calls":70,"peak":8,"coverage":50,"after":[30,20,30],"reread":30,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:03检查对象：关注的学者和期刊已完成检查：50 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。"}
+{"id":"A","n":31,"j":21,"k":31,"count":83,"dom":1118,"loadMs":406.3,"updateMs":270,"calls":70,"peak":8,"coverage":50,"after":[30,21,31],"reread":30,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:04检查对象：关注的学者和期刊已完成检查：50 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。"}
+{"id":"A","n":60,"j":25,"k":40,"count":125,"dom":1879,"loadMs":197.5,"updateMs":235.8,"calls":70,"peak":8,"coverage":50,"after":[30,25,40],"reread":30,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:05检查对象：关注的学者和期刊已完成检查：50 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。","reloaded":30}
+{"id":"A","n":100,"j":30,"k":50,"count":180,"dom":2914,"loadMs":415.9,"updateMs":279.5,"calls":70,"peak":8,"coverage":50,"after":[30,30,50],"reread":30,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:06检查对象：关注的学者和期刊已完成检查：50 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。"}
+{"id":"A","n":300,"j":60,"k":90,"count":450,"dom":8064,"loadMs":265.8,"updateMs":307.2,"calls":70,"peak":8,"coverage":50,"after":[30,60,90],"reread":30,"aliases":[17,16],"saved":true,"archive":true,"translation":"保留","summary":"本次已完成检查；没有新文章也是正常结果。上次成功取得数据：2026/12/19 17:15:06检查对象：关注的学者和期刊已完成检查：50 项部分来源暂时无法查询：0 项本次未能检查：0 项完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。"}
+{"id":"auto","n":30}
+{"id":"read","after":{"journal":[],"scholar":[],"keyword":[]},"states":{"p1":{"saved":true,"read":false,"ignored":false}},"archive":[],"translations":{"p1":"保留"}}
+{"id":"E","left":[]}
+{"id":"D","hits":[true,true],"buttons":2,"states":{"p1":{"saved":false,"read":true,"ignored":false}}}
+{"id":"B","before":["First","Second"],"after":["First"]}
+{"id":"C","before":{"p1":{"saved":true,"read":false,"ignored":false}},"after":{"p2":{"saved":false,"read":true,"ignored":false}},"archive":[]}
+{"id":"fault","ui":true,"error":true,"disk":{}}
+{"id":"flow","mid":{"p1":{"saved":true,"read":false,"ignored":true}},"after":{"p1":{"saved":true,"read":false,"ignored":false}}}
+{"id":"cross","newButtons":1}
+{"id":"degrade","before":2,"after":2,"error":true}
+{"id":"mixed","coverage":["partial","success"],"items":0}
+{"id":"noStatus","buttons":0}
+{"id":"reminder","buttons":1,"back":true}
+{"id":"openalex:A123","before":"0000-0002-1825-0097","after":"0000-0001-5109-3700","review":false}
+{"id":"add","journals":1,"keywords":1,"checked":1}
+{"id":"render","n":10,"ms":[23.4,9.3,8.8],"dom":583}
+{"id":"render","n":30,"ms":[23.5,11.6,11.6],"dom":1323}
+{"id":"render","n":60,"ms":[28.5,12.4,23.2],"dom":2073}
+{"id":"render","n":100,"ms":[28.8,18.2,15.1],"dom":3073}
+{"id":"render","n":300,"ms":[57.1,55.2,41.9],"dom":7893}
+{"id":"small","width":360,"doc":360,"top":2014,"focusable":206}
+{"id":"small","width":320,"doc":320,"top":2014,"focusable":206}
+{"id":"small","width":640,"doc":640,"top":2018,"focusable":206}
+{"id":"small","width":1280,"doc":1280,"top":218,"focusable":206}
+{"id":"kb","focus":true,"return":true}

@@ -1,0 +1,20 @@
+{"id":"coverage","http":200,"returned":30,"coverage":50,"items":120,"success":50,"ready":116,"complete":true,"tail":{"followedAt":"2024-03-02T00:00:00.000Z","itemKeys":[],"ready":true},"keys":[true,false]}
+{"id":"history","http":200,"coverage":0,"items":0}
+{"id":"authors","sameTitle":[],"total":1}
+{"id":"queue","pending":["p1"],"afterUnfollow":["p1"]}
+{"id":"newScope","pending":[],"again":[]}
+{"id":"partial","complete":true,"later":["p1"]}
+{"id":"matches","before":22,"disk":20,"worker":20}
+{"id":"F","first":["民族志甲刊"],"second":["民族志甲刊"],"calls":[2,0]}
+{"id":"negative","bad":[],"retry":[],"providerCalls":0}
+{"id":"date","providers":[{"provider":"openalex","status":"success"},{"provider":"semanticScholar","status":"success"}],"items":[["10.1234/date","2026-01-01","year"]]}
+{"id":"orcid","given":"0000-0002-1825-0097","returned":"0000-0001-5109-3700","ids":["A123"],"confirm":false,"warnings":[]}
+{"id":"mix","candidates":[["crossref-name:alex lin",["10.1234/field0","10.1234/field1"],null]],"calls":2}
+{"id":"translate","http":200,"chars":2729,"parts":10,"last":false}
+{"id":"put","was":99,"now":2,"people":0}
+{"id":"disjoint","revision":4,"state":{"saved":true,"read":false,"ignored":false},"translation":"ok"}
+{"id":"backup","original":3,"startup":0,"after":0,"backupAfter":0}
+{"id":"corrupt","restored":3,"backup":3}
+{"id":"badLedger","returnedEmpty":true,"ready":false}
+{"id":"reimport","cleared":{"journal":[],"scholar":[],"keyword":[]},"revision":3,"after":3,"fromBlocked":true}
+{"id":"blocked","home":500,"body":"Anthropology Canteen could not complete this request.","scheduler":"recovery-required","get":409,"patch":409,"unchanged":true}

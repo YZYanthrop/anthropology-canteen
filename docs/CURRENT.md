@@ -1,6 +1,6 @@
 # Current project snapshot
 
-Last updated: 2026-10-11
+Last updated: 2026-12-19
 
 ## Stable product
 
@@ -20,6 +20,12 @@ Last updated: 2026-10-11
 - 各平台共用应用/服务实现及产品版本。
 
 ## Current work
+
+[第一阶段技术审计](audits/r1-2026-12-19/README.md)已完成，待用户审阅，未批准实施。
+隔离合成复现 6 条 P0 路径，包括超过 30 位学者的更新回写及首读失败后的清空。
+先保全资料，按[交接](handoffs/r1-audit-2026-12-19.md)复核。原目录与 main 均不作为直接实施基线。
+
+## Previous release
 
 [三平台重新发行目标](plans/v1.3.4-three-platform-reissue.md)已完成，状态Released（有限验收），等待用户验收。
 共享lint/build、Node186/UI39；Mac各73项及8阶段原包smoke；Windows自动40项（迁移32项）和真实UAC通过。
