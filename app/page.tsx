@@ -1320,6 +1320,22 @@ function safeLocalData(value: unknown): LocalData {
   };
 }
 
+// GET always returns the portable server's normalized v8 envelope. A valid
+// HTTP response without that envelope must never authorize an empty save.
+function readSnapshot(value: unknown): LocalData {
+  const data = value as Partial<LocalData> | null;
+  const subscriptions = data?.subscriptions;
+  if (
+    data?.version !== 8 || !Number.isSafeInteger(data.revision) || (data.revision ?? -1) < 0 ||
+    !Array.isArray(subscriptions?.scholar) || !Array.isArray(subscriptions.journal) ||
+    !Array.isArray(subscriptions.keyword) ||
+    [data.states, data.translations, data.articleArchive, data.scholarProfiles]
+      .some((field) => !field || typeof field !== "object" || Array.isArray(field)) ||
+    (data.feed != null && !Array.isArray(data.feed.items))
+  ) throw new Error("Invalid local data");
+  return safeLocalData(data);
+}
+
 function hasStoredLocalData(data: LocalData) {
   return (
     data.subscriptions.journal.length > 0 ||
@@ -1333,30 +1349,63 @@ function hasStoredLocalData(data: LocalData) {
   );
 }
 
-function readLegacyBrowserData(): LocalData | null {
-  const data = defaultLocalData();
+function readLegacyBrowserData() {
+  let snapshot: Map<string, string | null>;
   try {
-    const storedSubscriptions = localStorage.getItem(LEGACY_SUBSCRIPTION_STORAGE);
-    const storedStates = localStorage.getItem(LEGACY_ARTICLE_STORAGE);
-    const storedFeed = localStorage.getItem(LEGACY_FEED_STORAGE);
-    const storedTranslations = localStorage.getItem(LEGACY_TRANSLATION_STORAGE);
-    if (storedSubscriptions) {
-      data.subscriptions = safeSubscriptions(JSON.parse(storedSubscriptions));
-    }
-    if (storedStates) data.states = safeArticleStates(JSON.parse(storedStates));
-    if (storedFeed) data.feed = safeFeed(JSON.parse(storedFeed));
-    if (storedTranslations) {
-      data.translations = safeTranslations(JSON.parse(storedTranslations));
-    }
+    snapshot = new Map(LEGACY_STORAGE_KEYS.map((key) => [key, localStorage.getItem(key)]));
   } catch {
+    // Browser storage can be disabled. The portable data path remains available.
     return null;
   }
-  const safe = safeLocalData(data);
-  return hasStoredLocalData(safe) ? safe : null;
+  function parse(key: string) {
+    const raw = snapshot.get(key);
+    if (raw == null) return undefined;
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid legacy data");
+    return value;
+  }
+  try {
+    const subscriptions = parse(LEGACY_SUBSCRIPTION_STORAGE);
+    const states = parse(LEGACY_ARTICLE_STORAGE);
+    const feed = parse(LEGACY_FEED_STORAGE);
+    const translations = parse(LEGACY_TRANSLATION_STORAGE);
+    const data = safeLocalData({ subscriptions, states, feed, translations });
+    const kinds = ["journal", "scholar", "keyword"] as const;
+    if (
+      (subscriptions && kinds.some((kind) => !Array.isArray(subscriptions[kind]) ||
+        subscriptions[kind].length !== data.subscriptions[kind].length)) ||
+      (states && Object.keys(states).length !== Object.keys(data.states).length) ||
+      (translations && Object.keys(translations).length !== Object.keys(data.translations).length) ||
+      (feed && (!data.feed || data.feed.items.length !== feed.items.length))
+    ) return "invalid" as const;
+    return hasStoredLocalData(data) ? { data, snapshot } : null;
+  } catch {
+    return "invalid" as const;
+  }
 }
 
-function clearLegacyBrowserData() {
-  for (const key of LEGACY_STORAGE_KEYS) localStorage.removeItem(key);
+function finishLegacyImport(legacy: { data: LocalData; snapshot: Map<string, string | null> }, saved: LocalData) {
+  const { data, snapshot } = legacy;
+  // Verify durable identities and user actions before removing any source key.
+  function records(value: LocalData) {
+    return JSON.stringify({
+      scholars: value.subscriptions.scholar.map((s) => [
+        s.subscriptionId, s.orcid, s.openAlexIds, s.semanticScholarIds, s.aliases, s.followedAt,
+      ]),
+      journals: value.subscriptions.journal.map((j) => [j.issn, j.followedAt]),
+      keywords: value.subscriptions.keyword.map((k) => [k.root, k.followedAt]),
+      states: value.states, translations: value.translations,
+      articles: value.feed?.items.map((item) => item.id),
+    });
+  }
+  if (saved.revision <= data.revision || records(saved) !== records(data)) return false;
+  for (const [key, value] of snapshot) {
+    if (localStorage.getItem(key) !== value) return false;
+  }
+  for (const [key, value] of snapshot) {
+    if (value !== null && localStorage.getItem(key) === value) localStorage.removeItem(key);
+  }
+  return true;
 }
 
 let portableSessionTokenPromise: Promise<string> | null = null;
@@ -1395,7 +1444,7 @@ async function writeLocalData(data: LocalData) {
     body: JSON.stringify(data),
   });
   if (!response.ok) throw new Error("local data unavailable");
-  return safeLocalData(await response.json());
+  return readSnapshot(await response.json());
 }
 
 async function patchLocalData(patch: Partial<LocalData>) {
@@ -1417,6 +1466,9 @@ export default function Home() {
   const [subscriptions, setSubscriptions] =
     useState<Subscriptions>(DEFAULT_SUBSCRIPTIONS);
   const [loading, setLoading] = useState(true);
+  const [readAttempt, setReadAttempt] = useState(0);
+  const [readState, setReadState] = useState<"reading" | "ready" | "failed" | "blocked">("reading");
+  const readyRef = useRef(false);
   const [updateAttempt, setUpdateAttempt] = useState<UpdateAttempt>("idle");
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -1533,6 +1585,7 @@ export default function Home() {
   }
 
   function persistLocalData(patch: Partial<LocalData>, silent = false) {
+    if (!readyRef.current) return Promise.resolve();
     const next = { ...localDataRef.current, ...patch };
     localDataRef.current = next;
     saveQueueRef.current = saveQueueRef.current
@@ -1551,6 +1604,7 @@ export default function Home() {
 
   useEffect(() => {
     let cancelled = false;
+    let blocked = false;
     async function boot() {
       setLoading(true);
       setError("");
@@ -1559,21 +1613,39 @@ export default function Home() {
           headers: await localApiHeaders(),
           cache: "no-store",
         });
+        blocked = response.status === 409;
         if (!response.ok) throw new Error("local data unavailable");
-        let data = safeLocalData(await response.json());
-        const legacyData = !hasStoredLocalData(data)
+        let data = readSnapshot(await response.json());
+        if (cancelled) return;
+        const legacyData = data.revision === 0 && !hasStoredLocalData(data)
           ? readLegacyBrowserData()
           : null;
 
-        if (legacyData) {
-          data = legacyData;
-          await writeLocalData(data);
-          clearLegacyBrowserData();
-          if (!cancelled) showNotice("已将旧版浏览器数据迁移到本地文件夹");
+        if (legacyData === "invalid") {
+          showError("未能完整读取旧版浏览器资料，原资料已保留。请先检查旧版备份。");
+        } else if (legacyData) {
+          data = await writeLocalData(legacyData.data);
+          if (cancelled) return;
+          try {
+            if (finishLegacyImport(legacyData, data)) {
+              showNotice("已将旧版浏览器数据迁移到本地文件夹");
+            } else {
+              showError("旧版资料有变动或未完整迁移，浏览器原资料已保留，请核对。");
+            }
+          } catch {
+            showNotice("本地文件已保存，浏览器仍保留旧版资料。");
+          }
         }
 
         if (cancelled) return;
         applyLocalData(data);
+        readyRef.current = true;
+        setReadState("ready");
+        if (!hasStoredLocalData(data)) {
+          // A first visit alone must not turn a fresh install into a deliberate clear.
+          setLoading(false);
+          return;
+        }
         const cachedAt = Date.parse(data.feed?.updatedAt || "");
         if (
           data.feed &&
@@ -1589,8 +1661,8 @@ export default function Home() {
         await loadFeed(false, undefined, data.subscriptions, data.feed);
       } catch {
         if (!cancelled) {
-          setError("无法读取文件夹内的本地数据，请确认已经完整解压且文件夹可写。");
-          setSubscriptions(DEFAULT_SUBSCRIPTIONS);
+          readyRef.current = false;
+          setReadState(blocked ? "blocked" : "failed");
           setLoading(false);
         }
       }
@@ -1598,13 +1670,15 @@ export default function Home() {
     void boot();
     return () => {
       cancelled = true;
+      readyRef.current = false;
     };
-    // Boot is intentionally a one-time migration and initial-load effect.
+    // Retry only on explicit request, never on a change to the loaded data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [readAttempt]);
 
   useEffect(() => {
     let cancelled = false;
+    if (readState !== "ready") return;
     async function loadLocalSettings() {
       try {
         const response = await fetch("/api/local-settings", {
@@ -1622,7 +1696,7 @@ export default function Home() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [readState]);
 
   function applyReminderStatus(status: ReminderStatus, syncForm = false) {
     setReminderStatus(status);
@@ -1798,11 +1872,12 @@ export default function Home() {
   }
 
   useEffect(() => {
+    if (readState !== "ready") return;
     const timer = window.setTimeout(() => void loadReminderStatus(), 0);
     return () => window.clearTimeout(timer);
     // Reminder status is loaded once for the portable runtime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [readState]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1957,6 +2032,7 @@ export default function Home() {
     sourceSubscriptions = subscriptions,
     cachedFeed: FeedResponse | null | undefined = undefined,
   ) {
+    if (!readyRef.current) return;
     setLoading(true);
     setUpdateAttempt("checking");
     setAttemptCoverage([]);
@@ -3086,6 +3162,38 @@ export default function Home() {
       setAttemptCoverage(cachedOverview?.coverage || null);
       await loadFeed(false, undefined, subscriptions, cachedOverview);
     }
+  }
+
+  if (readState !== "ready") {
+    const reading = readState === "reading";
+    return (
+      <main className="app-shell" aria-busy={reading}>
+        <header className="topbar">
+          <div className="brand"><span className="brand-mark">AC</span><strong>ANTHROPOLOGY CANTEEN</strong></div>
+        </header>
+        <div className="workspace">
+          <aside className="sidebar" aria-label="关注与筛选">
+            <div className="sidebar-note">学者动态 · 期刊更新 · 关键词命中</div>
+          </aside>
+          {reading ? <section className="feed">正在读取本地资料…</section> : (
+            <section className="feed">
+              <div className="error-banner" role="alert">
+                <h2>无法读取文件夹内的本地数据</h2>
+                <p>{readState === "blocked"
+                  ? "资料可能正在迁移或等待恢复。请保留新旧文件夹、备份和恢复记录，确认恢复完成后再试。"
+                  : "请确认程序已完整解压，文件夹可读写。若问题持续，请先备份整个 data 文件夹，保留原文件和备份。"}</p>
+                <p>读取成功前，页面不会更新或保存资料。</p>
+                <button type="button" className="primary-button" onClick={() => {
+                  portableSessionTokenPromise = null;
+                  setReadState("reading");
+                  setReadAttempt((attempt) => attempt + 1);
+                }}>重新读取</button>
+              </div>
+            </section>
+          )}
+        </div>
+      </main>
+    );
   }
 
   return (

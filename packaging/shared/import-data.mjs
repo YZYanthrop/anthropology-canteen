@@ -1,6 +1,7 @@
 import {
   access,
   lstat,
+  realpath,
   readFile,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -86,6 +87,9 @@ function validateSettingsSchema(value, label) {
   if (value.version !== 2 && value.version !== 3) {
     throw new Error(`${label} must use settings version 2 or 3.`);
   }
+  if ("reminders" in value && !isObject(value.reminders)) {
+    throw new Error("旧版提醒设置无法验证，请保留原文件。");
+  }
   const unknown = Object.keys(value).filter((key) => !SETTINGS_FIELDS.has(key));
   if (unknown.length) {
     throw new Error(`${label} contains fields that Anthropology Canteen does not import.`);
@@ -156,50 +160,126 @@ async function assertNoLiveServer(targetDirectory) {
   }
 }
 
-async function installValidatedFiles({ targetDirectory, files, transactionOptions }) {
-  // The same existing utility is present at the product root in source and
-  // portable archives. Launchers and archive layout do not change.
-  const utilityUrl = new URL(basename(dirname(fileURLToPath(import.meta.url))) === "shared"
-    ? "../../reminder-utils.mjs" : "../reminder-utils.mjs", import.meta.url);
-  const { installFileTransaction } = await import(utilityUrl.href);
-  return installFileTransaction(files.map((file) => ({
-    destination: join(targetDirectory, file.name), bytes: file.bytes,
-  })), transactionOptions);
+const importFiles = [
+  [DATA_NAME, "data"],
+  [SETTINGS_NAME, "settings"],
+  [REMINDER_STATE_NAME, "reminder-state"],
+  [REMINDER_SECRET_NAME, "reminder-secret"],
+];
+
+const operationLocks = [
+  ".reminder-operation.lock",
+  ".scheduler-update.lock",
+  ".anthropology-canteen-reminder.lock",
+  ".anthropology-canteen-local-data.lock",
+  ".anthropology-canteen-local-settings.lock",
+  ".anthropology-canteen-migration.lock",
+];
+
+async function readOptional(file) {
+  try { return await readFile(file); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function checkScheduler(directory) {
+  const bytes = await readOptional(join(directory, ".scheduler-update.json"));
+  if (bytes === null) return;
+  let phase;
+  try { phase = JSON.parse(bytes)?.phase; } catch { /* Block ambiguous state. */ }
+  if (!["restored", "committed"].includes(phase)) {
+    throw new Error("提醒任务恢复未完成。请保留新旧目录和恢复记录。");
+  }
+}
+
+async function checkSource(directory, assertMigrationReady) {
+  // The old directory may be read-only. Never create a lock or remove an
+  // abandoned lock there. Verify the source once more just before promotion.
+  await assertNoLiveServer(directory);
+  await assertMigrationReady(directory);
+  await checkScheduler(directory);
+  if (await exists(join(directory, ".migration-recovery.json"))) {
+    throw new Error("旧版仍有迁移记录待处理，请先核对恢复情况。");
+  }
+  for (const lock of [...operationLocks, ".migration-write.lock"]) {
+    if (await exists(join(directory, lock))) {
+      throw new Error("旧版资料仍有操作锁。请确认旧版已退出并保留所有恢复材料。");
+    }
+  }
 }
 
 export async function importPortableData({ source, targetRoot, transactionOptions }) {
   const { dataFile, sourceDirectory } = await resolveSource(resolve(source));
   const targetDirectory = join(resolve(targetRoot), "data");
   const destinationData = join(targetDirectory, DATA_NAME);
-  if (resolve(dataFile) === resolve(destinationData)) {
+  if (resolve(dataFile) === resolve(destinationData) ||
+      (await exists(targetDirectory) && await realpath(sourceDirectory) === await realpath(targetDirectory))) {
     throw new Error("The source and destination data files are the same.");
   }
-
-  const dataBytes = await validatedJson(dataFile, DATA_NAME, "data");
-  const settingsFile = join(sourceDirectory, SETTINGS_NAME);
-  const files = [{ name: DATA_NAME, source: dataFile, bytes: dataBytes }];
-  if (await exists(settingsFile)) {
-    const bytes = await validatedJson(settingsFile, SETTINGS_NAME, "settings");
-    files.push({ name: SETTINGS_NAME, source: settingsFile, bytes });
-  }
-  const reminderStateFile = join(sourceDirectory, REMINDER_STATE_NAME);
-  if (await exists(reminderStateFile)) {
-    const bytes = await validatedJson(reminderStateFile, REMINDER_STATE_NAME, "reminder-state");
-    files.push({ name: REMINDER_STATE_NAME, source: reminderStateFile, bytes });
-  }
-  const reminderSecretFile = join(sourceDirectory, REMINDER_SECRET_NAME);
-  if (await exists(reminderSecretFile)) {
-    const bytes = await validatedJson(reminderSecretFile, REMINDER_SECRET_NAME, "reminder-secret");
-    files.push({ name: REMINDER_SECRET_NAME, source: reminderSecretFile, bytes });
-  }
-
+  // Packaged tools and the source checkout share the same migration utility.
+  const utilityUrl = new URL(basename(dirname(fileURLToPath(import.meta.url))) === "shared"
+    ? "../../reminder-utils.mjs" : "../reminder-utils.mjs", import.meta.url);
+  const { installFileTransaction, assertMigrationReady, withDirectoryLock } = await import(utilityUrl.href);
+  await checkSource(sourceDirectory, assertMigrationReady);
   await assertNoLiveServer(targetDirectory);
-  const backups = await installValidatedFiles({ targetDirectory, files, transactionOptions });
+  await assertMigrationReady(targetDirectory);
+  await checkScheduler(targetDirectory);
+
+  const files = [];
+  const snapshots = [];
+  const backupUpdates = [];
+  for (const [name, kind] of importFiles) {
+    const path = name === DATA_NAME ? dataFile : join(sourceDirectory, name);
+    const destination = join(targetDirectory, name);
+    const expectedBytes = await readOptional(destination);
+    const bytes = name === DATA_NAME || await exists(path) ? await validatedJson(path, name, kind) : null;
+    snapshots.push({ path, bytes });
+    if (bytes === null) continue;
+    const previousBackup = await readOptional(destination + ".backup");
+    if (expectedBytes === null && previousBackup !== null) {
+      throw new Error("当前文件缺失但仍有备份，请先恢复当前资料再导入。");
+    }
+    files.push({ destination, expectedBytes, bytes });
+    if (previousBackup !== null) {
+      // A later recovery must not revive unrelated data or a different
+      // credential. The transaction also archives the original backup.
+      backupUpdates.push({ destination: destination + ".backup", expectedBytes: previousBackup, bytes });
+    }
+  }
+
+  async function beforeReplace() {
+    await transactionOptions?.beforeReplace?.();
+    await checkSource(sourceDirectory, assertMigrationReady);
+    for (const { path, bytes } of snapshots) {
+      const current = await readOptional(path);
+      if (current === null ? bytes !== null : !bytes || !current.equals(bytes)) {
+        throw new Error("旧版资料在导入过程中发生变化，已停止导入。");
+      }
+    }
+    await assertNoLiveServer(targetDirectory);
+    await checkScheduler(targetDirectory);
+    for (const file of files) {
+      if (!backupUpdates.some((backup) => backup.destination === file.destination + ".backup") &&
+          await exists(file.destination + ".backup")) {
+        throw new Error("导入准备期间出现新备份，请先核对当前资料。");
+      }
+    }
+  }
+
+  // Fail fast on an active writer. The shared transaction also compares each
+  // destination with its original bytes under the migration-write lock.
+  const install = () => installFileTransaction([...files, ...backupUpdates], { ...transactionOptions, beforeReplace });
+  const guarded = operationLocks.reduceRight((next, lock) =>
+    () => withDirectoryLock(join(targetDirectory, lock), next, 0), install);
+  const backups = await guarded();
+  const imported = (name) => files.some((file) => file.destination === join(targetDirectory, name));
   return {
     destinationData,
-    importedSettings: files.some((file) => file.name === SETTINGS_NAME),
-    importedReminderState: files.some((file) => file.name === REMINDER_STATE_NAME),
-    importedReminderSecret: files.some((file) => file.name === REMINDER_SECRET_NAME),
+    importedSettings: imported(SETTINGS_NAME),
+    importedReminderState: imported(REMINDER_STATE_NAME),
+    importedReminderSecret: imported(REMINDER_SECRET_NAME),
     backups,
   };
 }

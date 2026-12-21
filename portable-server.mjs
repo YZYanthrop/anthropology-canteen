@@ -18,6 +18,7 @@ import {
   cleanReminderConfig,
   deleteReminderSecret,
   inspectReminderSecret,
+  readJsonWithBackup,
   readReminderState,
   saveReminderSecret,
   withDirectoryLock,
@@ -853,33 +854,15 @@ function hasLocalDataContent(data) {
       data.subscriptions.scholar.length ||
       data.subscriptions.keyword.length ||
       Object.keys(data.states).length ||
-      Object.keys(data.articleArchive).length ||
-      Object.keys(data.translations).length ||
-      Object.keys(data.scholarProfiles).length ||
+      Object.keys(data.articleArchive || {}).length ||
+      Object.keys(data.translations || {}).length ||
+      Object.keys(data.scholarProfiles || {}).length ||
       data.feed?.items.length,
   );
 }
 
 async function ensureDataRoot() {
   await mkdir(dataRoot, { recursive: true });
-}
-
-async function readJsonWithBackup(file) {
-  try {
-    const value = parseJson(await readFile(file, "utf8"));
-    if (!isPlainObject(value)) throw new Error("Current local file is not a valid JSON object");
-    return value;
-  } catch (primaryError) {
-    if (primaryError?.code === "ENOENT") throw primaryError;
-    try {
-      const recovered = parseJson(await readFile(`${file}.backup`, "utf8"));
-      if (!isPlainObject(recovered)) throw new Error("Backup is not a valid JSON object");
-      await writeJsonAtomic(file, recovered);
-      return recovered;
-    } catch {
-      throw primaryError;
-    }
-  }
 }
 
 function migrationLockPath() {
@@ -891,7 +874,8 @@ function isPlainObject(value) {
 }
 
 function validateMigrationData(value) {
-  if (!Number.isInteger(value?.version) || value.version < 2 || value.version > LOCAL_DATA_VERSION) {
+  if (!isPlainObject(value) || !Number.isInteger(value.version)) throw new Error("invalid-data");
+  if (value.version < 2 || value.version > LOCAL_DATA_VERSION) {
     throw new Error("unsupported-data");
   }
   if (!isPlainObject(value.subscriptions) || !isPlainObject(value.states)) {
@@ -900,9 +884,17 @@ function validateMigrationData(value) {
   for (const kind of ["journal", "scholar", "keyword"]) {
     if (!Array.isArray(value.subscriptions[kind])) throw new Error("invalid-data");
   }
+  if ("revision" in value && (!Number.isSafeInteger(value.revision) || value.revision < 0)) {
+    throw new Error("invalid-data");
+  }
+  for (const field of ["translations", "articleArchive", "scholarProfiles"]) {
+    if (value[field] != null && !isPlainObject(value[field])) throw new Error("invalid-data");
+  }
+  if (value.feed != null && !Array.isArray(value.feed.items)) throw new Error("invalid-data");
 }
 
 function validateMigrationSettings(value) {
+  if (!isPlainObject(value) || !Number.isInteger(value.version)) throw new Error("invalid-settings");
   if (![2, LOCAL_SETTINGS_VERSION].includes(value?.version)) {
     throw new Error("unsupported-settings");
   }
@@ -952,9 +944,25 @@ async function readMigrationJson(file, validate) {
 
 async function readMigrationTarget(file, validate) {
   try {
-    return await readMigrationJson(file, validate);
+    const target = await readMigrationJson(file, validate);
+    // Let the local reader validate and recover its own backup first. A
+    // missing primary is insufficient evidence that this is a new copy.
+    if (!target.exists && await fileExists(`${file}.backup`)) {
+      return { exists: true, backupOnly: true };
+    }
+    return target;
   } catch (error) {
     return { exists: true, error };
+  }
+}
+
+async function fileExists(file) {
+  try {
+    await stat(file);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
   }
 }
 
@@ -1010,6 +1018,37 @@ function reminderIdentity(settings) {
   });
 }
 
+async function assertSourceReady(sourceRoot) {
+  const directory = resolve(sourceRoot, "data");
+  const recovery = await migrationRecoveryStatus(directory);
+  if (recovery.blocked || recovery.cleanupPending || await schedulerRecoveryPending(sourceRoot)) {
+    throw new Error("Source recovery has not finished");
+  }
+  for (const name of [
+    ".migration-write.lock", ".anthropology-canteen-reminder.lock",
+    ".reminder-operation.lock", ".scheduler-update.lock",
+    ".anthropology-canteen-local-data.lock", ".anthropology-canteen-local-settings.lock",
+    ".anthropology-canteen-migration.lock",
+  ]) {
+    if (await fileExists(resolve(directory, name))) throw new Error("Source in use");
+  }
+  let pid;
+  try {
+    pid = Number((await readFile(resolve(directory, "anthropology-canteen-server.pid"), "utf8")).trim());
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") return;
+      throw error;
+    }
+    throw new Error("Source server active");
+  }
+}
+
 export async function findSiblingMigrationCandidates(options = {}) {
   const parentRoot = dirname(root);
   let entries = [];
@@ -1037,6 +1076,7 @@ export async function findSiblingMigrationCandidates(options = {}) {
       const info = await (options.statFile || stat)(candidate);
       if (!info.isFile()) continue;
       found = true;
+      await assertSourceReady(siblingRoot);
       const source = await (options.readCandidate || readMigrationJson)(candidate, validateMigrationData);
       if (!source.exists) { incomplete = true; continue; }
       const data = cleanLocalData(source.value);
@@ -1045,6 +1085,7 @@ export async function findSiblingMigrationCandidates(options = {}) {
         candidates.push({
           root: siblingRoot,
           dataFile: candidate,
+          bytes: source.bytes,
           data,
           mtimeMs: Number.isFinite(savedAtMs) ? savedAtMs : info.mtimeMs,
         });
@@ -1053,7 +1094,11 @@ export async function findSiblingMigrationCandidates(options = {}) {
       if (!found && error.code === "ENOENT") {
         // An existing unrelated folder with no product data is not an error.
         // A directory that disappeared after enumeration is a partial scan.
-        try { await stat(siblingRoot); } catch { incomplete = true; }
+        try {
+          await stat(siblingRoot);
+          if (await fileExists(`${candidate}.backup`) ||
+              (await migrationRecoveryStatus(dirname(candidate))).blocked) incomplete = true;
+        } catch { incomplete = true; }
       } else incomplete = true;
     }
   }
@@ -1089,6 +1134,44 @@ async function loadSourceReminderFiles(candidate) {
   return { settings, state, secret };
 }
 
+async function verifySourceSnapshot(candidate, source) {
+  await assertSourceReady(candidate.root);
+  const current = await loadSourceReminderFiles(candidate);
+  for (const key of ["settings", "state", "secret"]) {
+    if (source[key].exists !== current[key].exists ||
+        (source[key].exists && !source[key].bytes.equals(current[key].bytes))) {
+      throw new Error("Source companion changed");
+    }
+  }
+  if (!candidate.bytes.equals(await readFile(candidate.dataFile))) {
+    throw new Error("Source data changed");
+  }
+}
+
+function isFirstUseData(value) {
+  // Check the validated original, before cleaning legacy identities/caches.
+  return !value.revision && !hasLocalDataContent(value);
+}
+
+function validateDataPair(current, backup) {
+  if (isFirstUseData(current) && !isFirstUseData(backup)) {
+    throw new Error("Unexpected history for blank data");
+  }
+}
+
+async function verifyEmptyTarget(current) {
+  // A first-use file must not hide a previous generation of real data.
+  // Normal readers can still use a populated primary with an old backup.
+  try {
+    const backup = await readMigrationJson(dataFile + ".backup", validateMigrationData);
+    if (backup.exists) validateDataPair(current, backup.value);
+  } catch (cause) {
+    const error = new Error("当前资料为空，但备份需要核对。请保留原件和备份，核对后再恢复或导入。", { cause });
+    error.code = "MIGRATION_RECOVERY_REQUIRED";
+    throw error;
+  }
+}
+
 async function ensureSiblingMigration(options = {}) {
   const recovery = await migrationRecoveryStatus(dataRoot);
   if (recovery.blocked || recovery.cleanupPending) {
@@ -1097,7 +1180,7 @@ async function ensureSiblingMigration(options = {}) {
   }
   if (reminderMigration?.outcome === "restored") return;
   await ensureDataRoot();
-  await withDirectoryLock(migrationLockPath(), async () => {
+  return withDirectoryLock(migrationLockPath(), async () => {
     if (reminderMigration?.outcome === "restored") return;
     const [targetData, targetSettings, targetState, targetSecret] = await Promise.all([
       readMigrationTarget(dataFile, validateMigrationData),
@@ -1107,11 +1190,13 @@ async function ensureSiblingMigration(options = {}) {
     ]);
     // Failure to read current data belongs to the current-data reader, not old
     // version discovery. Never pick a source to conceal a damaged current file.
-    if (targetData.error) return;
+    if (targetData.error || targetData.backupOnly) return;
 
-    const targetDataIsEmpty = !targetData.exists || (
-      targetData.value && !hasLocalDataContent(cleanLocalData(targetData.value))
-    );
+    // A deliberate last deletion leaves a positive revision. Only a pristine
+    // installation may continue looking for a portable folder added later.
+    const targetDataIsEmpty = !targetData.exists || isFirstUseData(targetData.value);
+    if (targetDataIsEmpty && targetData.exists) await verifyEmptyTarget(targetData.value);
+    if (targetSettings.error || targetSettings.backupOnly || targetState.error || targetSecret.error) return;
     const targetSettingsAreBlank = !targetSettings.exists || (
       targetSettings.value && isBlankLocalSettings(targetSettings.value)
     );
@@ -1126,6 +1211,7 @@ async function ensureSiblingMigration(options = {}) {
       if (["source-scan-failed", "source-scan-incomplete"].includes(reminderMigration?.reason)) reminderMigration = undefined;
       return;
     }
+    if (await schedulerRecoveryPending(root)) return;
     let discovery;
     try { discovery = await (options.scan || findSiblingMigrationCandidates)(); }
     catch { discovery = { candidates: [], reason: "source-scan-failed" }; }
@@ -1135,7 +1221,9 @@ async function ensureSiblingMigration(options = {}) {
     }
     if (["source-scan-failed", "source-scan-incomplete"].includes(reminderMigration?.reason)) reminderMigration = undefined;
     const candidates = discovery.candidates;
-    if (!candidates.length) return;
+    // This is the only path that authorizes a new blank file. The decision
+    // belongs to this call, never to a process-global last status.
+    if (!candidates.length) return targetDataIsEmpty;
 
     let candidate;
     let backfill = false;
@@ -1207,7 +1295,7 @@ async function ensureSiblingMigration(options = {}) {
     const targetIdentity = targetSettings.value ? reminderIdentity(targetSettings.value) : "";
     const canUseSourceReminder = Boolean(
       sourceSettings &&
-      (targetSettingsAreBlank || sourceIdentity === targetIdentity),
+      (targetSettingsAreBlank || (sourceIdentity && sourceIdentity === targetIdentity)),
     );
     const files = [];
     if (!backfill && targetDataIsEmpty) {
@@ -1244,8 +1332,39 @@ async function ensureSiblingMigration(options = {}) {
     try {
       const targets = new Map([[dataFile, targetData], [settingsFile, targetSettings],
         [reminderStateFile, targetState], [reminderSecretFile, targetSecret]]);
-      for (const file of files) file.expectedBytes = targets.get(file.destination)?.bytes ?? null;
-      await installMigrationFiles(files);
+      const backupUpdates = [];
+      for (const file of files) {
+        file.expectedBytes = targets.get(file.destination)?.bytes ?? null;
+        const backup = file.destination + ".backup";
+        if (file.expectedBytes !== null && await fileExists(backup)) {
+          // Keep any existing recovery pair in the same generation. The
+          // transaction separately archives both previous files.
+          const expectedBytes = await readFile(backup);
+          if (file.destination === dataFile) {
+            const value = parseJson(expectedBytes.toString("utf8"));
+            validateMigrationData(value);
+            validateDataPair(targetData.value, value);
+          }
+          backupUpdates.push({ destination: backup, expectedBytes, bytes: file.bytes });
+        }
+      }
+      await installMigrationFiles([...files, ...backupUpdates], {
+        async beforeReplace() {
+          await verifySourceSnapshot(candidate, source);
+          if (await schedulerRecoveryPending(root)) throw new Error("Pending local scheduler recovery");
+          // A reminder backfill depends on the target identity even when
+          // settings themselves are not among the files being replaced.
+          if (targetSettings.bytes && !targetSettings.bytes.equals(await readFile(settingsFile))) {
+            throw new Error("Target settings changed");
+          }
+          for (const file of files) {
+            const backup = file.destination + ".backup";
+            if (!backupUpdates.some((item) => item.destination === backup) && await fileExists(backup)) {
+              throw new Error("Backup appeared during discovery");
+            }
+          }
+        },
+      });
     } catch (error) {
       recordReminderMigration("manual-import-required", error.recovery === "incomplete" || error.code === "MIGRATION_RECOVERY_REQUIRED"
         ? "recovery-incomplete" : error.cleanupFailed || error.code === "MIGRATION_CLEANUP_REQUIRED"
@@ -1270,32 +1389,62 @@ async function ensureSiblingMigration(options = {}) {
   });
 }
 
+function incompleteDiscoveryError() {
+  const error = new Error("旧版资料未能安全迁移。请保留两个文件夹及备份，先检查恢复记录、文件夹权限及旧版是否已关闭。未创建空白资料。");
+  error.code = "MIGRATION_DISCOVERY_FAILED";
+  return error;
+}
+
 async function readLocalDataFile(options = {}) {
-  await ensureSiblingMigration(options);
-  await assertMigrationReady(dataRoot);
+  const canInitialize = await ensureSiblingMigration(options);
   try {
-    const value = await readJsonWithBackup(dataFile);
-    validateMigrationData(value);
+    const value = await readJsonWithBackup(dataFile, validateMigrationData);
+    if (!canInitialize && isFirstUseData(value)) throw incompleteDiscoveryError();
     return cleanLocalData(value);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    if (["source-scan-failed", "source-scan-incomplete"].includes(reminderMigration?.reason)) {
-      const discoveryError = new Error("无法完整查找旧版本，当前资料尚未建立。请恢复文件夹访问后重试，或使用旧版导入工具；未创建空白资料。");
-      discoveryError.code = "MIGRATION_DISCOVERY_FAILED";
-      throw discoveryError;
-    }
+    if (!canInitialize) throw incompleteDiscoveryError();
     const data = emptyLocalData();
-    await writeJsonAtomic(dataFile, data);
+    try {
+      await writeJsonAtomic(dataFile, data, { validate: validateMigrationData, expectedBytes: null });
+    } catch (writeError) {
+      // Another reader can have completed the first launch while this caller
+      // waited on the write lock. Never replace that reader's initialized file.
+      if (!await fileExists(dataFile)) throw writeError;
+      return cleanLocalData(await readJsonWithBackup(dataFile, validateMigrationData));
+    }
     return data;
   }
 }
 
-async function writeLocalDataFile(value) {
+async function writeLocalDataFile(value, expectedBytes) {
   await ensureDataRoot();
   const data = cleanLocalData(value, true);
   data.revision = Math.max(0, data.revision) + 1;
-  await writeJsonAtomic(dataFile, data);
+  await writeJsonAtomic(dataFile, data, {
+    validate: validateMigrationData,
+    validatePair: validateDataPair,
+    ...(expectedBytes !== undefined ? { expectedBytes } : {}),
+  });
   return data;
+}
+
+async function replaceLocalDataFile(value) {
+  return withDirectoryLock(localDataLockPath(), async () => {
+    await assertMigrationReady(dataRoot);
+    const target = await readMigrationTarget(dataFile, validateMigrationData);
+    if (target.error || target.backupOnly) {
+      const error = new Error("请先重新读取本地资料并核对备份，暂时不能覆盖当前资料。");
+      error.code = "MIGRATION_RECOVERY_REQUIRED";
+      throw error;
+    }
+    // A legacy browser import must respect the same discovery and recovery
+    // gates as GET and PATCH, including an older folder that just appeared.
+    if (!target.exists || isFirstUseData(target.value)) {
+      if (!await ensureSiblingMigration()) throw incompleteDiscoveryError();
+    }
+    return writeLocalDataFile(value, target.bytes ?? null);
+  });
 }
 
 function localDataLockPath() {
@@ -1328,10 +1477,9 @@ async function patchLocalDataFile(patch) {
 
 async function readLocalSettingsFile() {
   await ensureSiblingMigration();
-  await assertMigrationReady(dataRoot);
   try {
     return cleanLocalSettings(
-      await readJsonWithBackup(settingsFile),
+      await readJsonWithBackup(settingsFile, validateMigrationSettings),
     );
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
@@ -1342,7 +1490,7 @@ async function readLocalSettingsFile() {
 async function writeLocalSettingsFile(value) {
   await ensureDataRoot();
   const settings = cleanLocalSettings(value);
-  await writeJsonAtomic(settingsFile, settings);
+  await writeJsonAtomic(settingsFile, settings, { validate: validateMigrationSettings });
   applyRuntimeSettings(settings);
   return settings;
 }
@@ -1783,9 +1931,7 @@ async function handleLocalData(url, method, body, headers) {
     const input = parseJson(textFromBody(body));
     const data = method === "PATCH"
       ? await patchLocalDataFile(input?.patch || {})
-      : await withDirectoryLock(localDataLockPath(), () =>
-          writeLocalDataFile(input),
-        );
+      : await replaceLocalDataFile(input);
     return jsonResponse(data);
   } catch (error) {
     return jsonResponse(
@@ -2034,7 +2180,9 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
       }
       if (!response) response = await serveAsset(request);
       if (response.status === 404) {
-        await refreshRuntimeSettings();
+        // The shell must render even when the local API is read-only or
+        // returning a recovery error. Only API routes use provider settings.
+        if (url.pathname.startsWith("/api/")) await refreshRuntimeSettings();
         response = await worker.fetch(
           request,
           { ASSETS: { fetch: serveAsset } },
@@ -2133,9 +2281,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   server.listen(port, "127.0.0.1", async () => {
     await ensureDataRoot();
     try { await refreshRuntimeSettings(); }
-    catch (error) {
-      if (error.code !== "MIGRATION_RECOVERY_REQUIRED") throw error;
-      // Keep the local status/recovery UI reachable without reading partial settings.
+    catch {
+      // A failed settings read must not take down the recovery page.
+      applyRuntimeSettings(emptyLocalSettings());
+      console.warn("无法读取本地设置。请在首页检查资料和恢复提示。");
     }
     await writeFile(pidFile, String(process.pid), "utf8");
     console.log("");

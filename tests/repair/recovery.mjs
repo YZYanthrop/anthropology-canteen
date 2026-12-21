@@ -95,7 +95,7 @@ for (const withSibling of [false, true]) {
       await missing(f.file);
     } else {
       assert.equal(read.status, 200);
-      assert.equal((await read.json()).subscriptions.scholar[0]?.label, "one");
+      assert.equal((await read.json()).subscriptions.scholar[0]?.label, "One");
       assert.equal(await utf8(f.backup), bytes);
       await f.app.patchLocalDataFile({ states: { ...sample().states, extra: { read: true } } });
       const again = await (await f.reload()).readLocalDataFile();
@@ -237,7 +237,7 @@ test("D07 two initial imports from the same blank snapshot must not both replace
   const winner = names[results.findIndex((res) => res.ok)];
   const final = await (await f.reload()).readLocalDataFile();
   assert.equal(final.revision, blank.revision + 1);
-  assert.equal(final.subscriptions.scholar[0].label, winner);
+  assert.equal(final.subscriptions.scholar[0].label, winner[0].toUpperCase() + winner.slice(1));
   assert.equal(final.articleArchive[winner].title, winner);
 });
 
@@ -262,7 +262,7 @@ test("D08 fresh installation can still discover a late valid sibling", async (t)
   assert.equal(blank.revision, 0);
   await f.sibling();
   const imported = await (await f.reload()).readLocalDataFile();
-  assert.equal(imported.subscriptions.scholar[0].label, "old");
+  assert.equal(imported.subscriptions.scholar[0].label, "Old");
   assert.equal(imported.translations.old, "保留译文");
 });
 
@@ -331,3 +331,94 @@ test("D08 unresolved target serves readable HTML but keeps local state locked th
   assert.equal(await utf8(f.file), bytes);
   assert.equal(await utf8(join(f.data, journalName)), log);
 });
+
+for (const fault of ["source lock", "target lock", "new companion", "target pid", "only backup"]) {
+  test("D08 manual import rechecks " + fault + " before replacement", async (t) => {
+    const f = await fixture(t);
+    const source = await f.sibling();
+    const original = JSON.stringify(sample("keep"));
+    await writeFile(fault === "only backup" ? f.backup : f.file, original);
+    if (fault.endsWith("lock")) {
+      const lock = join(fault === "source lock" ? source : f.data, ".anthropology-canteen-reminder.lock");
+      await mkdir(lock);
+      await writeFile(join(lock, "owner"), process.pid + ":synthetic");
+    }
+    let reached = false;
+    const transactionOptions = {
+      async checkpoint(stage) {
+        if (stage !== "replace") return;
+        reached = true;
+        if (fault === "new companion") {
+          await writeFile(join(source, "anthropology-canteen-settings.json"), '{"version":3}');
+        }
+        if (fault === "target pid") {
+          await writeFile(join(f.data, "anthropology-canteen-server.pid"), String(process.pid));
+        }
+      },
+    };
+    await assert.rejects(importPortableData({ source, targetRoot: f.root, transactionOptions }));
+    if (["new companion", "target pid"].includes(fault)) assert.ok(reached);
+    if (fault === "only backup") await missing(f.file);
+    assert.equal(await utf8(fault === "only backup" ? f.backup : f.file), original);
+    assert.equal(await utf8(join(source, dataName)), JSON.stringify(sample("old")));
+  });
+}
+
+for (const where of ["source", "target"]) {
+  test("D08 import rejects pending scheduler recovery at " + where, async (t) => {
+    const f = await fixture(t);
+    const source = await f.sibling();
+    const journal = join(where === "source" ? source : f.data, ".scheduler-update.json");
+    await writeFile(journal, '{"phase":"pending"}');
+    await assert.rejects(importPortableData({ source, targetRoot: f.root }));
+    await missing(f.file);
+    assert.equal(await utf8(journal), '{"phase":"pending"}');
+  });
+}
+
+test("D08 import makes backup and primary refer to the same installation", async (t) => {
+  const f = await fixture(t);
+  const source = await f.sibling();
+  const previous = JSON.stringify(sample("discarded", 81));
+  await writeFile(f.backup, previous);
+  await writeFile(f.file, JSON.stringify(sample("keep", 82)));
+  const result = await importPortableData({ source, targetRoot: f.root });
+  assert.equal(await utf8(f.backup), await utf8(join(source, dataName)));
+  assert.ok((await Promise.all(result.backups.map(utf8))).includes(previous));
+  await f.app.patchLocalDataFile({ translations: { old: "新译文" } });
+  assert.equal((await f.app.readLocalDataFile()).translations.old, "新译文");
+});
+
+test("D06 a blank primary cannot conceal a populated backup during discovery", async (t) => {
+  const f = await fixture(t);
+  await f.sibling();
+  const blank = JSON.stringify(f.app.emptyLocalData());
+  const history = JSON.stringify(sample("protected"));
+  await writeFile(f.file, blank);
+  await writeFile(f.backup, history);
+  const request = await f.client();
+  assert.equal((await request()).status, 409);
+  assert.equal((await request("PATCH", { patch: { states: {} } })).status, 409);
+  assert.equal(await utf8(f.file), blank);
+  assert.equal(await utf8(f.backup), history);
+});
+
+for (const reason of ["bad companion", "running worker", "source changed"]) {
+  test("D08 discovery preserves an unused target on " + reason, async (t) => {
+    const f = await fixture(t);
+    const source = await f.sibling();
+    const input = join(source, dataName);
+    const scan = async () => {
+      const found = await f.app.findSiblingMigrationCandidates();
+      if (reason === "source changed") await writeFile(input, JSON.stringify(sample("changed")));
+      return found;
+    };
+    if (reason === "bad companion") {
+      await writeFile(join(source, "anthropology-canteen-settings.json"), '{"version":3,"reminders":[]}');
+    }
+    if (reason === "running worker") await mkdir(join(source, ".anthropology-canteen-reminder.lock"));
+    await assert.rejects(f.app.readLocalDataFile({ scan }));
+    await missing(f.file);
+    assert.equal(await utf8(input), JSON.stringify(sample(reason === "source changed" ? "changed" : "old")));
+  });
+}

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, open, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, rmdir, stat, unlink, utimes } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -210,30 +210,82 @@ export async function readReminderState(root = MODULE_ROOT) {
   }
 }
 
-export async function writeJsonAtomic(file, value) {
-  return withDirectoryLock(join(dirname(file), ".migration-write.lock"), async () => {
-    await assertMigrationReady(dirname(file));
-    return writeJsonAtomicUnlocked(file, value);
-  });
+function dataRecoveryError(cause) {
+  const error = new Error("当前资料或备份无法安全核对，请保留原文件和备份，停止覆盖并检查后再试。", { cause });
+  error.code = "MIGRATION_RECOVERY_REQUIRED";
+  return error;
 }
 
-async function writeJsonAtomicUnlocked(file, value) {
-  await mkdir(dirname(file), { recursive: true });
-  try {
-    JSON.parse(await readFile(file, "utf8"));
-    await copyFile(file, `${file}.backup`);
-  } catch {
-    // Missing or corrupt primary files must not replace a known-good backup.
+function validatedJson(bytes, validate) {
+  const value = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid JSON record");
   }
-  const temp = `${file}.tmp-${process.pid}-${randomUUID()}`;
-  const handle = await open(temp, "w");
-  try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
+  validate?.(value);
+  return value;
+}
+
+/** Only an absent pair is a first run. A read error is not permission to
+ * replace the primary. Restore exact validated bytes through the journal,
+ * keeping a damaged original separately and never rotating the good backup. */
+export async function readJsonWithBackup(file, validate) {
+  await assertMigrationReady(dirname(file));
+  const original = await optionalBytes(file);
+  if (original !== null) {
+    try {
+      return validatedJson(original, validate);
+    } catch (error) {
+      if (error.code === "UNSUPPORTED_VERSION" || /^unsupported-/.test(error.message)) {
+        throw dataRecoveryError(error);
+      }
+    }
   }
-  await rename(temp, file);
+  const backupPath = file + ".backup";
+  const backup = await optionalBytes(backupPath);
+  if (original === null && backup === null) {
+    throw Object.assign(new Error("No local record or backup"), { code: "ENOENT" });
+  }
+  if (backup === null) throw dataRecoveryError();
+  try {
+    const value = validatedJson(backup, validate);
+    await installFileTransaction([{ destination: file, bytes: backup, expectedBytes: original }], {
+      async beforeReplace() {
+        if (!sameBytes(await optionalBytes(backupPath), backup)) throw dataRecoveryError();
+      },
+    });
+    return value;
+  } catch (error) {
+    throw dataRecoveryError(error);
+  }
+}
+
+export async function writeJsonAtomic(file, value, options = {}) {
+  return withDirectoryLock(join(dirname(file), ".migration-write.lock"), async () => {
+    await assertMigrationReady(dirname(file));
+    const original = await optionalBytes(file);
+    if (Object.hasOwn(options, "expectedBytes") && !sameBytes(original, options.expectedBytes)) {
+      throw dataRecoveryError();
+    }
+    const backup = file + ".backup";
+    try {
+      options.validate?.(value);
+      const current = original === null ? null : validatedJson(original, options.validate);
+      if (options.validate || options.validatePair || Object.hasOwn(options, "expectedBytes")) {
+        const saved = await optionalBytes(backup);
+        if (saved !== null) {
+          const old = validatedJson(saved, options.validate);
+          if (!current || (old.revision ?? 0) > (current.revision ?? 0)) throw dataRecoveryError();
+          options.validatePair?.(current, old);
+        }
+      }
+    } catch (error) {
+      throw dataRecoveryError(error);
+    }
+    const bytes = JSON.stringify(value, null, 2) + "\n";
+    // Publish the backup atomically too: a short write must leave both files intact.
+    if (original !== null) await durableBytes(backup, original);
+    await durableBytes(file, bytes);
+  });
 }
 
 const MIGRATION_JOURNAL = ".migration-recovery.json";
@@ -266,11 +318,21 @@ export async function assertMigrationReady(directory) {
 }
 
 async function durableBytes(file, bytes, exclusive = false) {
-  const temporary = exclusive ? file : `${file}.${randomUUID()}.tmp`;
+  const temporary = exclusive ? file : `${file}.tmp-${process.pid}-${randomUUID()}`;
   const handle = await open(temporary, "wx", 0o600);
-  try { await handle.writeFile(bytes); await handle.sync(); }
-  finally { await handle.close(); }
-  if (!exclusive) await rename(temporary, file);
+  try {
+    try { await handle.writeFile(bytes); await handle.sync(); }
+    finally { await handle.close(); }
+    if (!exclusive) await rename(temporary, file);
+  } catch (error) {
+    // Exclusive targets include the recovery journal. Only remove temporary
+    // files that this call successfully created and owns.
+    if (!exclusive) {
+      try { await rm(temporary, { force: true }); }
+      catch (cleanupError) { throw new AggregateError([error, cleanupError], "写入失败，临时文件清理未完成。"); }
+    }
+    throw error;
+  }
 }
 
 /** Shared by automatic migration and the portable manual importer. All regular
@@ -337,8 +399,9 @@ export async function installFileTransaction(files, options = {}) {
         }
       }
       for (const file of prepared) {
-        if (!sameBytes(await optionalBytes(file.destination), file.original)) throw new Error("Migration target changed during preparation");
         await checkpoint("replace", file.index);
+        if (file.index === 0) await options.beforeReplace?.();
+        if (!sameBytes(await optionalBytes(file.destination), file.original)) throw new Error("Migration target changed during preparation");
         await (options.renameFile || rename)(file.temporary, file.destination);
         if (!sameBytes(await readFile(file.destination), file.bytes)) throw new Error("Replacement did not verify");
       }
@@ -408,28 +471,63 @@ export async function writeReminderState(root, value) {
   return state;
 }
 
+async function removeEmptyLock(lock) {
+  try { await rmdir(lock); }
+  catch (error) {
+    // Another contender may already have acquired the directory.
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+function ownerExited(owner) {
+  const pid = Number(/^([1-9]\d*):.+$/.exec(owner)?.[1]);
+  if (!Number.isInteger(pid) || pid > 0x7fffffff || pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === "ESRCH"; }
+}
+
+async function reclaimLock(lock) {
+  const ownerPath = join(lock, "owner");
+  try {
+    const info = await stat(lock);
+    if (Date.now() - info.mtimeMs <= 10 * 60 * 1000) return;
+    const observed = await optionalBytes(ownerPath);
+    if (observed && !ownerExited(observed.toString("utf8"))) return;
+    // Serialize contenders, then check the exact token again. The subdirectory
+    // pins this generation until its owner is unlinked, even after a pause.
+    await withDirectoryLock(join(lock, ".reclaim"), async () => {
+      if (observed && sameBytes(observed, await optionalBytes(ownerPath))) await unlink(ownerPath);
+    }, 0);
+    await removeEmptyLock(lock);
+  } catch (error) {
+    if (!["ENOENT", "LOCK_BUSY"].includes(error.code)) throw error;
+  }
+}
+
 export async function withDirectoryLock(lock, callback, timeoutMs = 15000) {
   await mkdir(dirname(lock), { recursive: true });
   const started = Date.now();
   const owner = `${process.pid}:${randomUUID()}`;
+  const ownerPath = join(lock, "owner");
   while (true) {
     try {
       await mkdir(lock);
-      await writeFile(join(lock, "owner"), owner, "utf8");
+      let handle;
+      try {
+        handle = await open(ownerPath, "wx", 0o600);
+        try { await handle.writeFile(owner); }
+        finally { await handle.close(); }
+      } catch (error) {
+        if (handle) await unlink(ownerPath);
+        await removeEmptyLock(lock);
+        throw error;
+      }
       break;
     } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      try {
-        const info = await stat(lock);
-        if (Date.now() - info.mtimeMs > 10 * 60 * 1000) {
-          await rm(lock, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // The lock disappeared between stat and retry.
-      }
+      if (!["EEXIST", "ENOENT"].includes(error.code)) throw error;
+      if (error.code === "EEXIST") await reclaimLock(lock);
       if (Date.now() - started >= timeoutMs) {
-        throw new Error("Anthropology Canteen reminder data is busy.");
+        throw Object.assign(new Error("Anthropology Canteen reminder data is busy."), { code: "LOCK_BUSY" });
       }
       await new Promise((resolveTimer) => setTimeout(resolveTimer, 150));
     }
@@ -443,13 +541,9 @@ export async function withDirectoryLock(lock, callback, timeoutMs = 15000) {
     return await callback();
   } finally {
     clearInterval(heartbeat);
-    try {
-      const currentOwner = await readFile(join(lock, "owner"), "utf8");
-      if (currentOwner === owner) {
-        await rm(lock, { recursive: true, force: true });
-      }
-    } catch {
-      // A stale-lock recovery may already have removed or replaced this lock.
+    if ((await optionalBytes(ownerPath))?.toString("utf8") === owner) {
+      await unlink(ownerPath);
+      await removeEmptyLock(lock);
     }
   }
 }

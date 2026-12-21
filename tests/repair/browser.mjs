@@ -1,5 +1,5 @@
 import test, { afterEach, after } from 'node:test';
-import { writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
@@ -13,11 +13,23 @@ let clients = [], saved = 0, failed = 0;
 async function open(data, opts = {}) {
   if (data) {
     await mkdir(dirname(primary), { recursive: true });
+    // Synthetic cases reuse the isolated service, never each other's backup.
+    await rm(primary + '.backup', { force: true });
     await writeFile(primary, JSON.stringify(data));
   }
   const ctx = await browser.newContext({ viewport: { width: opts.width || 1366, height: 768 }, serviceWorkers: 'block' });
   clients.push(ctx);
   const page = await ctx.newPage();
+  if (opts.legacy) {
+    await page.addInitScript((data) => {
+      localStorage.setItem("anthropology-canteen.subscriptions.v1", JSON.stringify(data));
+    }, opts.legacy);
+  }
+  if (opts.legacyState) {
+    await page.addInitScript(() => {
+      localStorage.setItem('anthropology-canteen.article-state.v1', JSON.stringify({ p1: { saved: true } }));
+    });
+  }
   page.setDefaultTimeout(12000);
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/*', async (route) => {
@@ -39,6 +51,10 @@ async function open(data, opts = {}) {
       await opts.slow;
     }
     if (path === '/api/local-data' && r.method() !== 'GET') {
+      if (r.method() === 'PUT' && opts.concurrentLegacy) {
+        await page.evaluate(() => localStorage.setItem('anthropology-canteen.article-state.v1',
+          JSON.stringify({ p2: { saved: true } })));
+      }
       opts.bytes = Buffer.byteLength(r.postData());
       opts.writes = (opts.writes || 0) + 1;
     }
@@ -150,7 +166,7 @@ test('D01 automatic refresh', async () => {
   await action(() => open(d));
   assert.equal((await disk()).subscriptions.scholar.length, 31);
 });
-for (const code of [409, 500])
+for (const code of [200, 409, 500])
   test('D02 failed read ' + code + ' does not allow writes and can retry', async () => {
     const d = fixture(2, 1, 1);
     d.states.p1 = { saved: true };
@@ -189,6 +205,44 @@ test('D02 slow read keeps editing unavailable until loaded', async () => {
   await add.click();
   await p.locator('.add-search input').waitFor();
 });
+
+for (const revision of [0, 7]) {
+  test('D08 browser import checks empty revision ' + revision, async () => {
+    const d = fixture(0);
+    d.revision = revision;
+    const opts = { legacy: fixture(1).subscriptions };
+    const before = saved;
+    const p = await open(d, opts);
+    // Imported subscriptions without a cache start a real background refresh.
+    // Wait for that write as well before reusing the fixture directory.
+    if (revision === 0) await until(() => saved > before);
+    const data = await disk();
+    assert.equal(data.subscriptions.scholar.length, revision === 0 ? 1 : 0);
+    const kept = await p.evaluate(() => !!localStorage.getItem("anthropology-canteen.subscriptions.v1"));
+    assert.equal(kept, revision !== 0);
+    if (revision) assert.equal(opts.writes || 0, 0);
+  });
+}
+
+for (const concurrentLegacy of [false, true]) {
+  test('D08 keeps legacy keys on ' + (concurrentLegacy ? 'concurrent browser change' : 'invalid list'), async () => {
+    const d = fixture(0);
+    d.revision = 0;
+    const opts = { legacyState: true, concurrentLegacy,
+      legacy: concurrentLegacy ? fixture(1).subscriptions : { scholar: [null], journal: [], keyword: [] } };
+    const p = await open(d, opts);
+    const raw = await p.evaluate(() => localStorage.getItem('anthropology-canteen.article-state.v1'));
+    assert.ok(JSON.parse(raw)?.[concurrentLegacy ? 'p2' : 'p1']?.saved);
+    assert.ok(await p.evaluate(() => localStorage.getItem('anthropology-canteen.subscriptions.v1')));
+    if (concurrentLegacy) {
+      assert.ok((await disk()).states.p1.saved);
+      await until(async () => !!(await disk()).feed);
+    } else {
+      assert.equal(opts.writes || 0, 0);
+      assert.deepEqual((await disk()).states, {});
+    }
+  });
+}
 
 test('D05 same name journals remove only selected ISSN', async () => {
   const d = fixture(1, 2);
