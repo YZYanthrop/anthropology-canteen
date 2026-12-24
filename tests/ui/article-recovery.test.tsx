@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import Home from "../../app/page";
+import { applyLocalPatch } from "./local-patch";
 
 function jsonResponse(value: unknown) {
   return new Response(JSON.stringify(value), {
@@ -33,12 +34,7 @@ function installApi(initialData: Record<string, unknown>) {
     }
     if (url === "/api/local-data") {
       if (init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body || "{}"));
-        localData = {
-          ...localData,
-          ...(body.patch || {}),
-          revision: Number(localData.revision || 0) + 1,
-        };
+        localData = applyLocalPatch(localData, init);
       }
       return jsonResponse(localData);
     }

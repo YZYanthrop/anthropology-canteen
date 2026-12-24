@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import worker from "./dist/server/index.js";
 import {
   assertMigrationReady,
@@ -583,11 +584,12 @@ function cleanFeed(value) {
   }
   return {
     items: value.items.slice(0, 250).map(cleanArticle).filter(Boolean),
-    updatedAt: clean(value.updatedAt, 80) || new Date().toISOString(),
+    // An undated cache is stale. Reading it must not manufacture freshness.
+    updatedAt: clean(value.updatedAt, 80),
     source: value.source === "fallback" ? "fallback" : "live",
     historyScholar: clean(value.historyScholar, 180) || undefined,
     scholars: Array.isArray(value.scholars)
-      ? cleanSubscriptions({ scholar: value.scholars }).scholar
+      ? cleanSubscriptions({ scholar: value.scholars }, cleanTimestamp(value.updatedAt, "")).scholar
       : [],
     warnings: Array.isArray(value.warnings)
       ? value.warnings.slice(0, 20).map((item) => clean(item, 500)).filter(Boolean)
@@ -714,13 +716,13 @@ function cleanScholarWork(value) {
   };
 }
 
-function cleanScholarProfileCandidate(value) {
+function cleanScholarProfileCandidate(value, fallbackFollowedAt) {
   if (!value || typeof value !== "object") return null;
   const subscription = cleanSubscriptions({
     journal: [],
     scholar: [value],
     keyword: [],
-  }).scholar[0];
+  }, fallbackFollowedAt).scholar[0];
   if (!subscription) return null;
   const representativeWorks = Array.isArray(value.representativeWorks)
     ? value.representativeWorks
@@ -775,7 +777,9 @@ function cleanScholarProfiles(value) {
   for (const [storedKey, profile] of Object.entries(value)) {
     const key = clean(storedKey, 300);
     if (!key || !profile || typeof profile !== "object") continue;
-    const candidate = cleanScholarProfileCandidate(profile.candidate);
+    // Candidate records need not have a follow date. Normalization must be
+    // deterministic across acknowledgements, retries and the next cache edit.
+    const candidate = cleanScholarProfileCandidate(profile.candidate, cleanTimestamp(profile.updatedAt));
     if (!candidate) continue;
     const works = Array.isArray(profile.works)
       ? profile.works.map(cleanScholarWork).filter(Boolean)
@@ -795,10 +799,16 @@ function cleanSavedAt(value) {
   return Number.isFinite(Date.parse(savedAt)) ? savedAt : new Date().toISOString();
 }
 
-function cleanLocalData(value = {}, refreshSavedAt = false) {
+// A pre-v4 file need not carry follow dates. A read leaves that file intact,
+// but the date shown by the first reader must survive the next locked save.
+let legacyReadAt;
+
+function cleanLocalData(value = {}, refreshSavedAt = false, originalFollows) {
   const now = new Date().toISOString();
   const savedAt = refreshSavedAt ? now : cleanSavedAt(value.savedAt);
-  const migrationBaseline = Number(value.version) >= 4 ? savedAt : now;
+  const legacy = Number(value.version) < 4;
+  if (legacy && !refreshSavedAt) legacyReadAt ??= now;
+  const migrationBaseline = legacy ? (refreshSavedAt ? now : legacyReadAt) : savedAt;
   const quarantineLegacyIdentity = [5, 6].includes(Number(value.version));
   const states = {};
   if (value.states && typeof value.states === "object") {
@@ -818,6 +828,21 @@ function cleanLocalData(value = {}, refreshSavedAt = false) {
   }
 
   const feed = quarantineLegacyIdentity ? null : cleanFeed(value.feed);
+  const reuseDates = originalFollows && (legacy || !Number.isFinite(Date.parse(value.savedAt)));
+  const subscriptions = cleanSubscriptions(
+    value.subscriptions, reuseDates ? "" : migrationBaseline, quarantineLegacyIdentity,
+  );
+  if (reuseDates) {
+    // Two local processes may normalize the same unconverted file at different
+    // times. Reuse only generated dates, never override an existing timestamp.
+    const original = checkedSubscriptions(originalFollows, migrationBaseline);
+    for (const [kind, key] of Object.entries(subscriptionKeys)) {
+      const dates = new Map(original[kind].map((entry) => [key(entry), entry.followedAt]));
+      for (const entry of subscriptions[kind]) {
+        entry.followedAt ||= dates.get(key(entry)) || migrationBaseline;
+      }
+    }
+  }
 
   return {
     version: LOCAL_DATA_VERSION,
@@ -826,11 +851,7 @@ function cleanLocalData(value = {}, refreshSavedAt = false) {
         ? value.revision
         : 0,
     savedAt,
-    subscriptions: cleanSubscriptions(
-      value.subscriptions,
-      migrationBaseline,
-      quarantineLegacyIdentity,
-    ),
+    subscriptions,
     states,
     articleArchive: cleanArticleArchive(
       quarantineLegacyIdentity ? null : value.articleArchive,
@@ -1426,7 +1447,68 @@ async function writeLocalDataFile(value, expectedBytes) {
   return data;
 }
 
+function invalidData() {
+  return Object.assign(new Error("资料格式无效，文件未改动。请重新读取后再试。"), { code: "INVALID_DATA" });
+}
+
+function saveConflict() {
+  return Object.assign(new Error("这项资料已由其他页面修改。请保留当前操作，重新读取并核对。"), { code: "DATA_CONFLICT" });
+}
+
+const dataMaps = ["states", "articleArchive", "translations", "scholarProfiles"];
+const stateFlags = ["saved", "read", "ignored"];
+const subscriptionKeys = {
+  scholar: (entry) => entry.subscriptionId,
+  journal: (entry) => entry.issn.toLowerCase().replace(/^issn\s*:?\s*/, "").replace(/^(\d{4})[\s-]?(\d{3}[\dx])$/, "$1-$2"),
+  keyword: (entry) => entry.root,
+};
+
+function checkedSubscriptions(value, savedAt) {
+  if (!isPlainObject(value)) throw invalidData();
+  const normalized = cleanSubscriptions(value, savedAt);
+  for (const kind of Object.keys(subscriptionKeys)) {
+    if (!Array.isArray(value[kind]) || normalized[kind].length !== value[kind].length) throw invalidData();
+  }
+  return normalized;
+}
+
+function checkMap(field, record) {
+  if (!isPlainObject(record)) throw invalidData();
+  for (const [id, item] of Object.entries(record)) {
+    if (!id || id === "__proto__" || id !== clean(id, field === "scholarProfiles" ? 300 : 500)) throw invalidData();
+    switch (field) {
+      case "states":
+        if (!isPlainObject(item) || stateFlags.some((flag) => Object.hasOwn(item, flag) && typeof item[flag] !== "boolean")) {
+          throw invalidData();
+        }
+        break;
+      case "articleArchive":
+        if (cleanArticle(item)?.id !== id) throw invalidData();
+        break;
+      case "translations":
+        if (typeof item !== "string" || !item.trim() || item.trim().length > 12000) throw invalidData();
+        break;
+      case "scholarProfiles":
+        if (!cleanScholarProfileCandidate(item?.candidate)) throw invalidData();
+        break;
+    }
+  }
+}
+
+function checkReplacement(value) {
+  try {
+    validateMigrationData(value);
+    checkedSubscriptions(value.subscriptions, value.savedAt);
+    for (const field of dataMaps) {
+      if (value[field] != null) checkMap(field, value[field]);
+    }
+  } catch {
+    throw invalidData();
+  }
+}
+
 async function replaceLocalDataFile(value) {
+  checkReplacement(value);
   return withDirectoryLock(localDataLockPath(), async () => {
     await assertMigrationReady(dataRoot);
     const target = await readMigrationTarget(dataFile, validateMigrationData);
@@ -1440,7 +1522,17 @@ async function replaceLocalDataFile(value) {
     if (!target.exists || isFirstUseData(target.value)) {
       if (!await ensureSiblingMigration()) throw incompleteDiscoveryError();
     }
-    return writeLocalDataFile(value, target.bytes ?? null);
+    const revision = target.value?.revision ?? 0;
+    const populated = target.exists && !isFirstUseData(target.value);
+    // On first use the source's revision belongs to a different copy. It
+    // cannot set this file's counter. Replacements must echo the local snapshot,
+    // including its save time when present, even for a migrated revision zero.
+    if (populated && (value.revision !== revision ||
+        (target.value.savedAt && value.savedAt !== target.value.savedAt) ||
+        (revision === 0 && !target.value.savedAt))) {
+      throw saveConflict();
+    }
+    return writeLocalDataFile({ ...value, revision }, target.bytes ?? null);
   });
 }
 
@@ -1452,23 +1544,153 @@ function localSettingsLockPath() {
   return resolve(dataRoot, ".anthropology-canteen-local-settings.lock");
 }
 
-async function patchLocalDataFile(patch) {
-  return withDirectoryLock(localDataLockPath(), async () => {
-    const current = await readLocalDataFile();
-    const allowed = {};
-    for (const key of [
-      "subscriptions",
-      "states",
-      "articleArchive",
-      "feed",
-      "translations",
-      "scholarProfiles",
-    ]) {
-      if (Object.prototype.hasOwnProperty.call(patch || {}, key)) {
-        allowed[key] = patch[key];
-      }
+function changedValue(before, desired, current) {
+  if (isDeepStrictEqual(before, desired) || isDeepStrictEqual(current, desired)) return current;
+  if (!isDeepStrictEqual(before, current)) throw saveConflict();
+  return desired;
+}
+
+function mergeSubscriptions(before, desired, current) {
+  const result = {};
+  for (const [kind, key] of Object.entries(subscriptionKeys)) {
+    const index = (list) => {
+      const byId = new Map(list.map((entry) => [key(entry), entry]));
+      if (byId.size !== list.length) throw saveConflict();
+      return byId;
+    };
+    const old = index(before[kind]);
+    const next = index(desired[kind]);
+    const entries = index(current[kind]);
+    for (const id of new Set([...old.keys(), ...next.keys()])) {
+      const value = changedValue(old.get(id), next.get(id), entries.get(id));
+      if (value) entries.set(id, value);
+      else entries.delete(id);
     }
-    return writeLocalDataFile({ ...current, ...allowed, revision: current.revision });
+    result[kind] = [...entries.values()];
+  }
+  return result;
+}
+
+function mergeState(before, desired, current) {
+  if (isDeepStrictEqual(before, desired)) return current;
+  const old = cleanArticleState(before);
+  const next = cleanArticleState(desired);
+  const result = cleanArticleState(current);
+  for (const flag of stateFlags) {
+    if (desired && !Object.hasOwn(desired, flag)) continue;
+    if (old[flag] !== next[flag]) result[flag] = next[flag];
+  }
+  if (!desired && !stateFlags.some((flag) => result[flag])) return undefined;
+  return result;
+}
+
+function mergeMap(field, before, desired, current, states) {
+  checkMap(field, before);
+  checkMap(field, desired);
+  if (field === "scholarProfiles") {
+    before = cleanScholarProfiles(before);
+    desired = cleanScholarProfiles(desired);
+  }
+  const merged = { ...current };
+  for (const id of new Set([...Object.keys(before), ...Object.keys(desired)])) {
+    const old = Object.hasOwn(before, id) ? before[id] : undefined;
+    const next = Object.hasOwn(desired, id) ? desired[id] : undefined;
+    const latest = Object.hasOwn(current, id) ? current[id] : undefined;
+    let value;
+    if (field === "states") {
+      value = mergeState(old, next, latest);
+    } else if (field === "articleArchive") {
+      // The archive follows the combined flags. An unbookmark on one page
+      // must not erase the snapshot still needed by an ignore on another.
+      if (states[id]?.saved || states[id]?.ignored) {
+        value = latest && old && next
+          ? changedValue(cleanArticle(old), cleanArticle(next), latest)
+          : latest || cleanArticle(next || old);
+      }
+    } else {
+      value = changedValue(old, next, latest);
+    }
+    if (value === undefined) delete merged[id];
+    else merged[id] = value;
+  }
+  return merged;
+}
+
+// A local, transient comparison token also detects older clients that edit
+// feed contents without changing updatedAt. Do not store it in v8 data.
+function feedToken(feed) {
+  return createHash("sha256").update(JSON.stringify(feed)).digest("hex");
+}
+
+function mergeLocalChanges(current, base, patch, skipStaleFeed) {
+  if (!isPlainObject(base) || !Number.isSafeInteger(base.revision) || base.revision < 0) throw invalidData();
+  if (base.revision > current.revision) throw saveConflict();
+  const result = { ...current };
+  if (Object.hasOwn(patch, "subscriptions") || Object.hasOwn(patch, "feed")) {
+    const original = checkedSubscriptions(base.subscriptions, current.savedAt);
+    if (Object.hasOwn(patch, "subscriptions")) {
+      result.subscriptions = mergeSubscriptions(
+        original, checkedSubscriptions(patch.subscriptions, current.savedAt), current.subscriptions,
+      );
+    }
+    if (Object.hasOwn(patch, "feed")) {
+      if (!Object.hasOwn(base, "feed") || (base.feed !== null && typeof base.feed?.updatedAt !== "string") ||
+          (patch.feed !== null && (!Array.isArray(patch.feed?.items) || !patch.feed.updatedAt))) {
+        throw invalidData();
+      }
+      // Compare the full worker snapshot or the browser’s compact feed token.
+      // Earlier callers that only supplied a time keep their original check.
+      const sameResult = !skipStaleFeed && current.feed?.updatedAt === patch.feed?.updatedAt &&
+        isDeepStrictEqual(current.feed, cleanFeed(patch.feed));
+      const stale = skipStaleFeed
+        ? !isDeepStrictEqual(current.feed, base.feed)
+        : !sameResult && (base.feedToken
+          ? feedToken(current.feed) !== base.feedToken
+          : current.feed?.updatedAt !== base.feed?.updatedAt);
+      if (!isDeepStrictEqual(original, current.subscriptions) || stale) {
+        // The worker still needs the latest subscriptions for its ledger.
+        if (skipStaleFeed) return current;
+        throw Object.assign(new Error("关注或缓存已更新，本次结果未覆盖文件。请重新读取。"), { code: "STALE_FEED" });
+      }
+      if (!sameResult) result.feed = patch.feed;
+    }
+  }
+  // Both complete maps and compact deltas express intent as before/after
+  // pairs. Absence from both sides never deletes another writer's entries.
+  for (const key of dataMaps) {
+    if (Object.hasOwn(patch, key)) {
+      result[key] = mergeMap(key, base[key], patch[key], current[key], result.states);
+    }
+  }
+  return result;
+}
+
+async function patchLocalDataFile(patch, { base, delta, uncertain = false, skipStaleFeed = false } = {}) {
+  if (!isPlainObject(patch) || (delta && !base)) throw invalidData();
+  return withDirectoryLock(localDataLockPath(), async () => {
+    await assertMigrationReady(dataRoot);
+    let target = await readMigrationTarget(dataFile, validateMigrationData);
+    if (target.error || target.backupOnly || !target.exists || isFirstUseData(target.value)) {
+      // Recovery and first use retain the same migration gates as GET.
+      await readLocalDataFile();
+      target = await readMigrationJson(dataFile, validateMigrationData);
+      if (!target.exists) throw saveConflict();
+    }
+    const current = cleanLocalData(target.value, false, base?.subscriptions);
+    if (base !== undefined) {
+      const result = mergeLocalChanges(current, base, patch, skipStaleFeed);
+      if (isDeepStrictEqual(current, result)) return current;
+      // After a lost response a change back to the original value may be
+      // intentional. Never replay an ambiguous edit over a newer decision.
+      if (uncertain && current.revision !== base.revision) throw saveConflict();
+      return writeLocalDataFile(result, target.bytes);
+    }
+    // Unversioned callers retain the original top-level replacement contract.
+    const allowed = {};
+    for (const key of ["subscriptions", "feed", ...dataMaps]) {
+      if (Object.hasOwn(patch, key)) allowed[key] = patch[key];
+    }
+    return writeLocalDataFile({ ...current, ...allowed }, target.bytes);
   });
 }
 
@@ -1917,7 +2139,9 @@ async function handleLocalData(url, method, body, headers) {
   try {
     if (method === "GET" || method === "HEAD") {
       const data = await readLocalDataFile();
-      return jsonResponse(method === "HEAD" ? null : data);
+      return jsonResponse(method === "HEAD" ? null : data, {
+        headers: { "x-canteen-feed": feedToken(data.feed) },
+      });
     }
     if (!["PUT", "PATCH"].includes(method)) {
       return jsonResponse(
@@ -1927,10 +2151,19 @@ async function handleLocalData(url, method, body, headers) {
     }
     const input = parseJson(textFromBody(body));
     const data = method === "PATCH"
-      ? await patchLocalDataFile(input?.patch || {})
+      ? await patchLocalDataFile(input?.patch, { base: input?.base, delta: input?.delta === true, uncertain: input?.uncertain === true })
       : await replaceLocalDataFile(input);
-    return jsonResponse(data);
+    const cacheChanged = method === "PUT" || Object.hasOwn(input.patch, "feed");
+    return jsonResponse(method === "PATCH" && input.delta === true ? { revision: data.revision } : data, {
+      headers: cacheChanged ? { "x-canteen-feed": feedToken(data.feed) } : {},
+    });
   } catch (error) {
+    if (error instanceof SyntaxError) error = invalidData();
+    if (["INVALID_DATA", "DATA_CONFLICT", "STALE_FEED"].includes(error.code)) {
+      return jsonResponse({ message: error.message, code: error.code }, {
+        status: error.code === "INVALID_DATA" ? 400 : 409,
+      });
+    }
     return jsonResponse(
       { message: ["MIGRATION_RECOVERY_REQUIRED", "MIGRATION_DISCOVERY_FAILED"].includes(error.code) ? error.message : "当前资料无法读取或写入，请保留文件并检查访问权限及备份。" },
       { status: ["MIGRATION_RECOVERY_REQUIRED", "MIGRATION_DISCOVERY_FAILED"].includes(error.code) ? 409 : 500 },

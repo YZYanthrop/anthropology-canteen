@@ -408,9 +408,15 @@ test("portable server upgrades version 2 data without losing saved content", asy
         ],
       },
     };
-    const quarantined = await apiFetch("/api/local-data", {
+    const stale = await apiFetch("/api/local-data", {
       method: "PUT",
       body: JSON.stringify(riskyV6),
+    });
+    assert.equal(stale.status, 409);
+    assert.deepEqual(JSON.parse(await readFile(primaryDataFile, "utf8")), diskData);
+    const quarantined = await apiFetch("/api/local-data", {
+      method: "PUT",
+      body: JSON.stringify({ ...riskyV6, revision: recovered.revision, savedAt: recovered.savedAt }),
     }).then((response) => response.json());
     assert.equal(quarantined.version, 8);
     assert.equal(

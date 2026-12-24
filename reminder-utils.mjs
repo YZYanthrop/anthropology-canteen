@@ -267,11 +267,12 @@ export async function writeJsonAtomic(file, value, options = {}) {
       throw dataRecoveryError();
     }
     const backup = file + ".backup";
+    let saved;
     try {
       options.validate?.(value);
       const current = original === null ? null : validatedJson(original, options.validate);
       if (options.validate || options.validatePair || Object.hasOwn(options, "expectedBytes")) {
-        const saved = await optionalBytes(backup);
+        saved = await optionalBytes(backup);
         if (saved !== null) {
           const old = validatedJson(saved, options.validate);
           if (!current || (old.revision ?? 0) > (current.revision ?? 0)) throw dataRecoveryError();
@@ -283,8 +284,8 @@ export async function writeJsonAtomic(file, value, options = {}) {
     }
     const bytes = JSON.stringify(value, null, 2) + "\n";
     // Publish the backup atomically too: a short write must leave both files intact.
-    if (original !== null) await durableBytes(backup, original);
-    await durableBytes(file, bytes);
+    if (original !== null) await durableBytes(backup, original, false, saved);
+    await durableBytes(file, bytes, false, original);
   });
 }
 
@@ -317,13 +318,29 @@ export async function assertMigrationReady(directory) {
   }
 }
 
-async function durableBytes(file, bytes, exclusive = false) {
+// A short-lived Windows reader can deny an atomic replacement. Keep the
+// synced temporary file and locks. Never retry over changed destination bytes.
+async function replaceAfterRead(temporary, file, expected) {
+  const delays = [12, 25, 50, 100, 200];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rename(temporary, file);
+    } catch (error) {
+      if (attempt >= delays.length || expected === undefined ||
+          !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+    }
+    await new Promise((done) => setTimeout(done, delays[attempt]));
+    if (!sameBytes(await optionalBytes(file), expected)) throw dataRecoveryError();
+  }
+}
+
+async function durableBytes(file, bytes, exclusive = false, expected) {
   const temporary = exclusive ? file : `${file}.tmp-${process.pid}-${randomUUID()}`;
   const handle = await open(temporary, "wx", 0o600);
   try {
     try { await handle.writeFile(bytes); await handle.sync(); }
     finally { await handle.close(); }
-    if (!exclusive) await rename(temporary, file);
+    if (!exclusive) await replaceAfterRead(temporary, file, expected);
   } catch (error) {
     // Exclusive targets include the recovery journal. Only remove temporary
     // files that this call successfully created and owns.

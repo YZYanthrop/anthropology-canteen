@@ -422,3 +422,318 @@ for (const reason of ["bad companion", "running worker", "source changed"]) {
     assert.equal(await utf8(input), JSON.stringify(sample(reason === "source changed" ? "changed" : "old")));
   });
 }
+
+test("D07 a late browser import cannot replace a populated revision zero target", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const blank = await (await request()).json();
+  const current = JSON.stringify(sample("recovered", 0));
+  await writeFile(f.file, current);
+  for (const replacement of [blank, sample("older", 50), { ...blank, revision: undefined }]) {
+    assert.equal((await request("PUT", replacement)).status, 409);
+    assert.equal(await utf8(f.file), current);
+  }
+  const latest = await (await request()).json();
+  const result = await request("PUT", { ...latest, translations: { recovered: "新译文" } });
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).revision, 1);
+});
+
+test("D07 invalid nested PUT must not erase the good snapshot", async (t) => {
+  const f = await fixture(t);
+  const current = sample();
+  await writeFile(f.file, JSON.stringify(current));
+  const request = await f.client();
+  for (const invalid of [
+    { states: { one: "not a state" } },
+    { states: { one: { saved: "false" } } },
+    { subscriptions: { ...current.subscriptions, scholar: [null] } },
+    { translations: { one: 42 } },
+    { articleArchive: { one: [] } },
+    { scholarProfiles: { p: false } },
+  ]) {
+    const result = await request("PUT", { ...current, ...invalid });
+    assert.equal(result.status, 400);
+    assert.equal(await utf8(f.file), JSON.stringify(current));
+  }
+});
+
+test("D04 compact changes retry after lost ACK without replacing a newer independent action", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.file, JSON.stringify(sample()));
+  const request = await f.client();
+  const change = {
+    delta: true, base: { revision: 7, states: {} }, patch: { states: { two: { read: true } } },
+  };
+  const ack = await request("PATCH", change);
+  assert.equal(ack.status, 200);
+  assert.deepEqual(await ack.json(), { revision: 8 });
+  const latest = await f.app.patchLocalDataFile({ translations: { one: "新译文" } });
+  const bytes = await utf8(f.file);
+  const retry = await request("PATCH", change);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), { revision: 9 });
+  assert.equal(await utf8(f.file), bytes);
+  assert.equal(latest.states.one.saved, true);
+  assert.equal(latest.states.two.read, true);
+  assert.equal(latest.translations.one, "新译文");
+});
+
+test("D04 stale unbookmark keeps archive when ignored concurrently, in either order", async (t) => {
+  const f = await fixture(t);
+  const original = sample(), request = await f.client();
+  const base = { revision: 7, states: original.states, articleArchive: original.articleArchive };
+  const unsave = { states: { one: { ...original.states.one, saved: false } }, articleArchive: {} };
+  const ignore = { states: { one: { ...original.states.one, ignored: true } }, articleArchive: original.articleArchive };
+  for (const patches of [[unsave, ignore], [ignore, unsave]]) {
+    await writeFile(f.file, JSON.stringify(original));
+    await rm(f.backup, { force: true });
+    for (const patch of patches) assert.equal((await request("PATCH", { base, patch, delta: true })).status, 200);
+    const current = await f.app.readLocalDataFile();
+    assert.deepEqual(current.states.one, { saved: false, read: true, ignored: true });
+    assert.equal(current.articleArchive.one.title, "one");
+  }
+});
+
+test("D04 stale feed cannot replace a newer cache or cross a refollow", async (t) => {
+  const f = await fixture(t);
+  const original = sample();
+  const base = { revision: 7, subscriptions: original.subscriptions, feed: null };
+  const patch = { feed: { updatedAt: "2026-02-03T00:00:00Z", items: [], source: "live" } };
+  const request = await f.client();
+  const refollow = structuredClone(original);
+  refollow.subscriptions.scholar[0].followedAt = "2026-02-02T00:00:00Z";
+  for (const snapshot of [refollow, { ...original, feed: { ...patch.feed, updatedAt: "2026-02-04T00:00:00Z" } }]) {
+    const bytes = JSON.stringify(snapshot);
+    await writeFile(f.file, bytes);
+    const res = await request("PATCH", { base, patch, delta: true });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).code, "STALE_FEED");
+    assert.equal(await utf8(f.file), bytes);
+    const current = await f.app.patchLocalDataFile(patch, { base: original, skipStaleFeed: true });
+    assert.equal(current.revision, original.revision);
+    assert.equal(await utf8(f.file), bytes);
+  }
+});
+
+test("D04 malformed delta cannot bypass the base check", async (t) => {
+  const f = await fixture(t);
+  const current = JSON.stringify(sample());
+  await writeFile(f.file, current);
+  const request = await f.client();
+  const patch = { states: { one: { saved: false } } };
+  for (const base of [undefined, { revision: 7 }, { revision: -1, states: {} }, { revision: 7, states: [] }]) {
+    assert.equal((await request("PATCH", { base, patch, delta: true })).status, 400);
+    assert.equal(await utf8(f.file), current);
+  }
+});
+
+test("D04 a repeated profile write without candidate follow time is idempotent", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.file, JSON.stringify(sample()));
+  const request = await f.client();
+  const scholarProfiles = { a: {
+    candidate: { label: "Person", subscriptionId: "openalex:A1", openAlexIds: ["A1"] },
+    works: [{ title: "Paper" }], updatedAt: savedAt,
+  } };
+  const change = { delta: true, base: { revision: 7, scholarProfiles: {} }, patch: { scholarProfiles } };
+  assert.equal((await request("PATCH", change)).status, 200);
+  const retry = await request("PATCH", change);
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).revision, 8);
+  const update = await request("PATCH", { delta: true, base: { revision: 8, scholarProfiles },
+    patch: { scholarProfiles: { a: { ...scholarProfiles.a, works: [{ title: "Updated" }] } } } });
+  assert.equal(update.status, 200);
+  assert.equal((await f.app.readLocalDataFile()).scholarProfiles.a.works[0].title, "Updated");
+});
+
+test("D04 absence of a flag is not an explicit unsave", async (t) => {
+  const f = await fixture(t);
+  const original = sample();
+  await writeFile(f.file, JSON.stringify(original));
+  const request = await f.client();
+  const change = { delta: true, base: { revision: 7, states: original.states }, patch: { states: { one: { read: false } } } };
+  assert.equal((await request("PATCH", change)).status, 200);
+  const latest = await f.app.readLocalDataFile();
+  assert.deepEqual(latest.states.one, { saved: true, read: false, ignored: false });
+  assert.equal(latest.articleArchive.one.title, "one");
+});
+
+test("D04 archive update changes only the requested record and conflicting changes reject atomically", async (t) => {
+  const f = await fixture(t);
+  const original = sample();
+  await writeFile(f.file, JSON.stringify(original));
+  const request = await f.client();
+  const change = (title) => ({ delta: true, base: { revision: 7, articleArchive: original.articleArchive },
+    patch: { articleArchive: { one: { ...original.articleArchive.one, title } } } });
+  assert.equal((await request("PATCH", change("Updated"))).status, 200);
+  const stale = await request("PATCH", change("Different"));
+  assert.equal(stale.status, 409);
+  const latest = await f.app.readLocalDataFile();
+  assert.equal(latest.articleArchive.one.title, "Updated");
+  assert.equal(latest.revision, 8);
+});
+
+for (const operation of ["query", "remove"]) {
+  test("D07 version 2 in place supports a fresh " + operation + " without changing generated follow dates", async (t) => {
+    const f = await fixture(t);
+    const old = {
+      version: 2,
+      subscriptions: {
+        scholar: ["Legacy Scholar", { label: "Later Person", openAlexIds: ["A36"] }],
+        keyword: ["ethics"], journal: [{ label: "Example", issn: "0001-0001" }],
+      },
+      states: { one: { saved: true } },
+    };
+    const bytes = JSON.stringify(old);
+    await writeFile(f.file, bytes);
+    const request = await f.client();
+    const initial = await (await request()).json();
+    assert.equal(initial.revision, 0);
+    assert.equal(await utf8(f.file), bytes);
+    const base = { revision: 0, subscriptions: initial.subscriptions, feed: null };
+    const desired = structuredClone(initial.subscriptions);
+    if (operation === "remove") desired.scholar.shift();
+    const patch = operation === "remove" ? { subscriptions: desired }
+      : { feed: { updatedAt: savedAt, items: [], source: "live", scholars: desired.scholar } };
+    const result = await request("PATCH", { base, patch, delta: true });
+    assert.equal(result.status, 200);
+    const latest = await (await f.reload()).readLocalDataFile();
+    assert.deepEqual(JSON.parse(JSON.stringify(latest.subscriptions)), desired);
+    assert.equal(latest.states.one.saved, true);
+    assert.equal(latest.version, 8);
+    assert.equal(latest.revision, 1);
+    assert.equal(await utf8(f.backup), bytes);
+  });
+}
+
+test("D04 ambiguous retry cannot resurrect a bookmark explicitly cleared by another client", async (t) => {
+  const f = await fixture(t);
+  const data = sample();
+  data.states.one.saved = false;
+  const article = data.articleArchive.one;
+  data.articleArchive = {};
+  await writeFile(f.file, JSON.stringify(data));
+  const request = await f.client();
+  const base = { revision: data.revision, states: data.states, articleArchive: {} };
+  const patch = { states: { one: { ...data.states.one, saved: true } }, articleArchive: { one: article } };
+  const edit = { delta: true, base, patch };
+  const first = await request("PATCH", edit);
+  assert.equal(first.status, 200);
+  const reverse = { base: { ...patch, revision: (await first.json()).revision }, patch: {
+    states: data.states, articleArchive: {},
+  } };
+  assert.equal((await request("PATCH", reverse)).status, 200);
+  const latest = await utf8(f.file);
+  assert.equal((await request("PATCH", { ...edit, uncertain: true })).status, 409);
+  assert.equal(await utf8(f.file), latest);
+  assert.deepEqual(JSON.parse(latest).articleArchive, {});
+});
+
+test("D04 a lost follow response cannot restore a later explicit cancellation", async (t) => {
+  const f = await fixture(t);
+  const data = sample();
+  await writeFile(f.file, JSON.stringify(data));
+  const request = await f.client();
+  const base = { revision: data.revision, subscriptions: data.subscriptions };
+  const patch = { subscriptions: { ...data.subscriptions, journal: [{ label: "A", issn: "1234-1234", followedAt: savedAt }] } };
+  const first = await request("PATCH", { delta: true, base, patch });
+  assert.equal(first.status, 200);
+  assert.equal((await request("PATCH", { base: { ...patch, revision: (await first.json()).revision },
+    patch: { subscriptions: data.subscriptions } })).status, 200);
+  const latest = await utf8(f.file);
+  assert.equal((await request("PATCH", { delta: true, base, patch, uncertain: true })).status, 409);
+  assert.equal(await utf8(f.file), latest);
+});
+
+test("D04 an in-place old feed with undated scholars remains comparable across reads", async (t) => {
+  const f = await fixture(t);
+  const old = sample();
+  old.feed = { items: [old.articleArchive.one], scholars: [{ label: "Former", openAlexIds: ["A2"] }] };
+  await writeFile(f.file, JSON.stringify(old));
+  const request = await f.client();
+  const result = await request();
+  const initial = await result.json();
+  const again = await (await request()).json();
+  assert.deepEqual(again.feed, initial.feed);
+  const base = { ...initial, feedToken: result.headers.get("x-canteen-feed") };
+  const patch = { feed: { updatedAt: savedAt, items: [], source: "live" } };
+  assert.equal((await request("PATCH", { base, patch, delta: true })).status, 200);
+  assert.equal((await f.app.readLocalDataFile()).feed.updatedAt, savedAt);
+});
+
+test("D07 a first import accepts an older copy's own revision without inheriting its counter", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const imported = sample("original", 87);
+  const result = await request("PUT", imported);
+  assert.equal(result.status, 200);
+  const saved = await result.json();
+  assert.equal(saved.revision, 1);
+  assert.deepEqual(saved.translations, imported.translations);
+  assert.equal(saved.subscriptions.scholar[0].followedAt, savedAt);
+  const bytes = await utf8(f.file);
+  assert.equal((await request("PUT", imported)).status, 409);
+  assert.equal(await utf8(f.file), bytes);
+});
+
+test("D07 same-counter older copies racing the first import cannot replace one another", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const responses = await Promise.all(["one", "two"].map((name) => request("PUT", sample(name, 1))));
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+  const saved = await (await request()).json();
+  assert.equal(saved.revision, 1);
+  assert.deepEqual(saved.translations, sample(responses[0].ok ? "one" : "two").translations);
+});
+
+for (const scenario of ["reader releases", "reader stays", "target changes"]) {
+  test("D04 D09 atomic replacement while " + scenario, async (t) => {
+    const f = await fixture(t);
+    const original = JSON.stringify(sample("original"));
+    const external = JSON.stringify(sample("newer", 12));
+    await writeFile(f.file, original);
+    const realRename = fs.rename;
+    let attempts = 0;
+    // Windows readers can deny replacement. Release the actual read handle
+    // on the first collision. Use an injected sharing violation on other OSes.
+    let reader = process.platform === "win32" ? await fs.open(f.file, "r") : null;
+    t.mock.method(fs, "rename", async (from, to) => {
+      if (to !== f.file) return realRename(from, to);
+      attempts++;
+      try {
+        if (process.platform !== "win32" && (attempts === 1 || scenario === "reader stays")) {
+          throw Object.assign(new Error("synthetic file busy"), { code: "EBUSY" });
+        }
+        return await realRename(from, to);
+      } catch (error) {
+        if (attempts === 1 && scenario !== "reader stays") {
+          await reader?.close();
+          reader = null;
+          if (scenario === "target changes") await writeFile(f.file, external);
+        }
+        throw error;
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      const update = f.app.patchLocalDataFile({ translations: { original: "updated" } });
+      if (scenario === "reader releases") {
+        assert.equal((await update).revision, 8);
+        assert.equal(JSON.parse(await utf8(f.file)).translations.original, "updated");
+        assert.equal(await utf8(f.backup), original);
+        assert.equal(attempts, 2);
+      } else {
+        await assert.rejects(update);
+        assert.equal(await utf8(f.file), scenario === "target changes" ? external : original);
+        if (scenario === "target changes") assert.equal(attempts, 1);
+        else assert.ok(attempts > 1 && attempts <= 8);
+      }
+      assert.equal((await readdir(f.data)).some(name => name.includes(".tmp-")), false);
+    } finally {
+      await reader?.close();
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+}

@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { localWrite, SaveError } from "./lib/local-writes";
+import { useLocalWrites } from "./lib/use-local-writes";
 import { journalForMatch, journalId } from "./lib/journal";
 import { updateSummary, type UpdateAttempt } from "./lib/update-summary";
 import {
@@ -1441,18 +1443,7 @@ async function writeLocalData(data: LocalData) {
     body: JSON.stringify(data),
   });
   if (!response.ok) throw new Error("local data unavailable");
-  return readSnapshot(await response.json());
-}
-
-async function patchLocalData(patch: Partial<LocalData>) {
-  const response = await fetch("/api/local-data", {
-    method: "PATCH",
-    headers: await localApiHeaders(),
-    cache: "no-store",
-    body: JSON.stringify({ patch }),
-  });
-  if (!response.ok) throw new Error("local data unavailable");
-  return safeLocalData(await response.json());
+  return { data: readSnapshot(await response.json()), feedToken: response.headers.get("x-canteen-feed") };
 }
 
 export default function Home() {
@@ -1518,7 +1509,9 @@ export default function Home() {
   const [profileLoading, setProfileLoading] = useState(false);
   const localDataRef = useRef<LocalData>(defaultLocalData());
   const overviewFeedRef = useRef<FeedResponse | null>(null);
-  const saveQueueRef = useRef(Promise.resolve());
+  const writes = useLocalWrites(localApiHeaders, (revision) => {
+    localDataRef.current = { ...localDataRef.current, revision };
+  }, () => { portableSessionTokenPromise = null; });
   const noticeTimerRef = useRef<number | undefined>(undefined);
   const feedRequestRef = useRef<AbortController | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
@@ -1582,22 +1575,12 @@ export default function Home() {
     setScholarProfiles(data.scholarProfiles);
   }
 
-  function persistLocalData(patch: Partial<LocalData>, silent = false) {
-    if (!readyRef.current) return Promise.resolve();
-    const next = { ...localDataRef.current, ...patch };
-    localDataRef.current = next;
-    saveQueueRef.current = saveQueueRef.current
-      .catch(() => undefined)
-      .then(() => patchLocalData(patch))
-      .then((saved) => {
-        if (localDataRef.current === next) {
-          localDataRef.current = { ...next, revision: saved.revision };
-        }
-      })
-      .catch(() => {
-        if (!silent) showError("本地文件保存失败，请确认文件夹可写");
-      });
-    return saveQueueRef.current;
+  function persistLocalData(patch: Partial<LocalData>, ids?: string[], success?: Notice) {
+    if (!readyRef.current) return;
+    const before = localDataRef.current;
+    const write = localWrite(before, patch, ids);
+    localDataRef.current = { ...before, ...patch };
+    writes.enqueue(write, success ? () => showNotice(success.message, success.action) : undefined);
   }
 
   useEffect(() => {
@@ -1615,6 +1598,7 @@ export default function Home() {
         if (!response.ok) throw new Error("local data unavailable");
         let data = readSnapshot(await response.json());
         if (cancelled) return;
+        writes.observeFeed(response.headers.get("x-canteen-feed"));
         const legacyData = data.revision === 0 && !hasStoredLocalData(data)
           ? readLegacyBrowserData()
           : null;
@@ -1622,8 +1606,10 @@ export default function Home() {
         if (legacyData === "invalid") {
           showError("未能完整读取旧版浏览器资料，原资料已保留。请先检查旧版备份。");
         } else if (legacyData) {
-          data = await writeLocalData(legacyData.data);
+          const imported = await writeLocalData(legacyData.data);
           if (cancelled) return;
+          data = imported.data;
+          writes.observeFeed(imported.feedToken);
           try {
             if (finishLegacyImport(legacyData, data)) {
               showNotice("已将旧版浏览器数据迁移到本地文件夹");
@@ -2102,14 +2088,14 @@ export default function Home() {
     }
   }
 
-  function saveSubscriptions(next: Subscriptions) {
+  function saveSubscriptions(next: Subscriptions, message: string) {
     feedRequestRef.current?.abort();
     feedRequestRef.current = null;
     setLoading(false);
     setUpdateAttempt("idle");
     setAttemptCoverage(null);
     setSubscriptions(next);
-    void persistLocalData({ subscriptions: next });
+    persistLocalData({ subscriptions: next }, undefined, { message });
   }
 
   function cachedProfileMatches(
@@ -2202,12 +2188,13 @@ export default function Home() {
       },
     };
     setScholarProfiles(nextProfiles);
-    void persistLocalData({ scholarProfiles: nextProfiles }, true);
+    persistLocalData({ scholarProfiles: nextProfiles });
   }
 
   function updateArticle(
     articleOrId: Article | string,
     patch: Partial<ArticleState>,
+    success?: Notice,
   ) {
     const id = typeof articleOrId === "string" ? articleOrId : articleOrId.id;
     const nextStates = {
@@ -2232,14 +2219,16 @@ export default function Home() {
     void persistLocalData({
       states: nextStates,
       articleArchive: nextArchive,
-    });
+    }, [id], success);
   }
 
   function ignoreArticle(article: Article) {
-    updateArticle(article, { ignored: true });
-    showNotice("已忽略这篇文章", {
-      label: "撤销",
-      run: () => updateArticle(article, { ignored: false }),
+    updateArticle(article, { ignored: true }, {
+      message: "已忽略这篇文章",
+      action: {
+        label: "撤销",
+        run: () => updateArticle(article, { ignored: false }),
+      },
     });
   }
 
@@ -2350,7 +2339,9 @@ export default function Home() {
       ...subscriptions,
       scholar: [...subscriptions.scholar, scholar],
     };
-    saveSubscriptions(next);
+    saveSubscriptions(next, scholar.trackingStatus === "verified"
+      ? "已添加到你的关注"
+      : "已添加到关注，自动更新可能不完整");
     saveCachedProfile(
       result,
       result.representativeWorks || [],
@@ -2363,11 +2354,6 @@ export default function Home() {
       setAddQuery("");
       setSearchResults([]);
     }
-    showNotice(
-      scholar.trackingStatus === "verified"
-        ? "已添加到你的关注"
-        : "档案已保存；自动更新可能不完整",
-    );
   }
 
   function saveManualScholar() {
@@ -2648,7 +2634,7 @@ export default function Home() {
         ...subscriptions,
         keyword: [...subscriptions.keyword, keywordSuggestion],
       };
-      saveSubscriptions(next);
+      saveSubscriptions(next, "已添加到你的关注");
       void loadFeed(false, historyScholar, next);
     } else if (addKind === "journal" && result) {
       if (subscriptions.journal.some((item) => journalId(item.issn) === journalId(result.value))) {
@@ -2666,7 +2652,7 @@ export default function Home() {
           },
         ],
       };
-      saveSubscriptions(next);
+      saveSubscriptions(next, "已添加到你的关注");
       void loadFeed(false, undefined, next);
     } else if (addKind === "scholar" && result) {
       followScholar(result);
@@ -2677,7 +2663,6 @@ export default function Home() {
     setAddOpen(false);
     setAddQuery("");
     setSearchResults([]);
-    showNotice("已添加到你的关注");
   }
 
   function removeSubscription(kind: MatchKind, label: string, id?: string) {
@@ -2710,7 +2695,7 @@ export default function Home() {
                 (item) => item.root !== id,
               ),
             };
-    saveSubscriptions(next);
+    saveSubscriptions(next, "已从关注列表移除");
     if (
       activeSubscription?.kind === kind &&
       (activeSubscription.id
@@ -2722,7 +2707,6 @@ export default function Home() {
       setHistoryScholar(undefined);
     }
     void loadFeed(false, undefined, next);
-    showNotice("已从关注列表移除");
   }
 
   async function selectSubscription(
@@ -2778,8 +2762,7 @@ export default function Home() {
         [article.id]: data.translation!,
       };
       setTranslations(next);
-      void persistLocalData({ translations: next });
-      showNotice("已生成中文摘要");
+      persistLocalData({ translations: next }, [article.id], { message: "已生成中文摘要" });
     } catch {
       showError("中文翻译暂时不可用");
     } finally {
@@ -3104,8 +3087,9 @@ export default function Home() {
       };
     }
     setStates(nextStates);
-    void persistLocalData({ states: nextStates });
-    showNotice(`已将 ${scholar.label} 的 ${articleIds.length} 篇新文章标为已读`);
+    persistLocalData({ states: nextStates }, articleIds, {
+      message: `已将 ${scholar.label} 的 ${articleIds.length} 篇新文章标为已读`,
+    });
   }
 
   async function resetToScholarOverview() {
@@ -3202,6 +3186,19 @@ export default function Home() {
         </div>
       </header>
 
+      {writes.state instanceof SaveError ? (
+        <div className="write-warning" role="alert">
+          <span><strong>本页有未保存的修改。</strong>{writes.state.message} 关闭页面前请重试。</span>
+          <button type="button" onClick={writes.retry}>重试保存</button>
+          {writes.state.conflict && <button type="button" onClick={writes.reload}>重新读取</button>}
+        </div>
+      ) : writes.stale ? (
+        <div className="write-warning" aria-live="polite">
+          <span>其他页面或后台已更改资料。本次检查未替换原有缓存。</span>
+          <button type="button" disabled={writes.state === "saving"} onClick={writes.reload}>重新读取</button>
+        </div>
+      ) : null}
+
       <div className="workspace">
         <aside className="sidebar" aria-label="关注与筛选" tabIndex={0}>
           <nav className="filter-nav" aria-label="信息流筛选">
@@ -3285,7 +3282,12 @@ export default function Home() {
           <div className="sidebar-note">
             <span className="pulse-dot" />
             <div>
-              <strong>配置保存在当前文件夹</strong>
+              <strong aria-live="polite">
+              {writes.state === "saving" ? "正在保存到当前文件夹…"
+                : writes.state instanceof SaveError ? "修改未保存"
+                : writes.state === "saved" && !writes.stale ? "已保存到当前文件夹"
+                : "配置保存在当前文件夹"}
+            </strong>
               <small>无需账号，复制自己的文件夹即可带走</small>
             </div>
           </div>

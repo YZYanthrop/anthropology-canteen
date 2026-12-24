@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   cleanReminderConfig,
   readReminderState,
@@ -55,7 +56,7 @@ function subscriptionScopes(subscriptions) {
       const raw = kind === "scholar" ? item.subscriptionId : kind === "journal" ? item.issn : item.root;
       const id = scopeId(kind, raw);
       return {
-        kind, id, key: kind + ":" + id, followedAt: item.followedAt,
+        kind, id, key: kind + ":" + id, followedAt: item.followedAt, subscription: item,
         legacyKey: legacyScopeKey(kind, item.label || item.root),
         storedKey: kind === "journal" ? legacyScopeKey(kind, raw) : kind + ":" + id,
       };
@@ -80,8 +81,10 @@ function checkedScopes(subscriptions, requested, feed) {
       reported.set(key, !reported.has(key) && row.status === "success" && providersOK);
     }
   }
+  // A lookup can expand to additional provider IDs while retaining the same
+  // subscription ID and follow time. Only baseline the exact scope checked.
   const eligible = (scope) => scope.id && queried.has(scope.key) &&
-    queried.get(scope.key).followedAt === scope.followedAt;
+    isDeepStrictEqual(queried.get(scope.key).subscription, scope.subscription);
   const sources = scopes.filter((scope) => scope.kind !== "keyword");
   const checked = new Set(sources
     .filter((scope) => eligible(scope) && reported.get(scope.key))
@@ -230,9 +233,13 @@ async function processReminder({ force = false, test = false } = {}) {
     state.lastAttemptAt = startedAt;
     const data = await readLocalDataFile();
     const feed = await fetchFeedForReminder(data.subscriptions);
-    // Keep the UI-sized cache independent of the full collection used for
-    // reminder baselines. The lock-protected patch returns the latest follows.
-    const mergedData = await patchLocalDataFile({ feed: { ...feed, items: feed.items.slice(0, 120) } });
+    // Another page may have refreshed or changed the watchlist during lookup.
+    // Compare under the write lock and use the latest follows even when the
+    // cache write is skipped. Baselines still use the full checked collection.
+    const mergedData = await patchLocalDataFile(
+      { feed: { ...feed, items: feed.items.slice(0, 120) } },
+      { base: data, skipStaleFeed: true },
+    );
     const coverage = checkedScopes(mergedData.subscriptions, data.subscriptions, feed);
     const pending = reconcileCheckedState(state, feed, startedAt, coverage);
 

@@ -15,6 +15,14 @@
 - feed 每批 32 项、4 个任务。进程内 OpenAlex、Semantic Scholar、Crossref 同时最多 4、1、3 个请求。单次超时 10 秒，短时限流或暂时故障补试一次，长 Retry-After 延后对应来源。缓存最多 512 项、约 8M 个响应字符、15 分钟，强制更新隔离旧结果。
 - 提醒通过 refresh=1 和 reminder=1 请求本次全部命中，展示缓存仍限 120 条。只有本轮完整成功且关注时间未变化的范围能建立基线。
 
+### 保存协议和冲突
+
+- 本地 PUT 验证原始格式，锁内检查目标的修订及原始字节。首次导入可接受旧副本自带的计数，修订从本地文件递增。替换已有资料时需要同修订并核对文件已有的保存时间。修订为零且已有内容的文件若缺少保存时间则阻止整份替换。旧客户端无 base 的 PATCH 继续按顶层字段替换，不能推断另一个旧客户端在同一字段内的意图。
+- 支持 PATCH 附 base 和 patch。base 包含读取时的修订和涉及字段的原值。新版页面再附 delta=true，仅传相关映射项并只要求修订回执。两侧都缺的键不动，只在原值一侧出现才表示删除。文章标记逐位更新，快照跟随合并后的收藏和忽略状态。关注列表按稳定 ID 比对三方，档案和译文按键比对。互相冲突的修改整笔返回 409，不留下半次操作。内容未变化不轮换备份。
+- GET、PUT 和更新缓存的 PATCH 返回临时响应头 x-canteen-feed。前台回传该值与查询名单，后台直接比较原快照。两者都会在写锁内核对查询起点，不能仅凭响应完成时刻覆盖并发期间的新结果。标记、译文和档案保存不更新前台的缓存凭据。
+- 主文件或已校验的备份因短暂占用无法原子替换时，保留写锁和已同步的临时文件，最多补试 5 次，累计等待 387 毫秒。每次先比对原始字节，目标变动即中止。其他写入故障仍立即报告。
+- 修改先进入内存队列，收到回执才提示操作成功。失败停在该笔并保留之后的修改，浏览器离开保护不保证在强制关闭或断电时生效。响应丢失后重试携带 uncertain=true，已达目标则直接确认，更高修订上仍需改动则报冲突。会话失效可在确认原程序运行后手动重试。恢复未完成的 409 只允许重试。数据冲突的 409 经用户确认可跳过当前一笔，继续其余修改后重读。新选项均不写入格式 8。
+
 以下带版本标题的章节保留各阶段的设计背景。
 
 ## v1.3.4 macOS disabled inspection
@@ -112,9 +120,9 @@ must remain inside the user-selected portable folder.
 - `data/anthropology-canteen-server.pid`: ephemeral runtime PID.
 
 These files are never build inputs and never belong in Git or a share archive.
-The main data schema is version 8 and carries a monotonic revision. Browser
-saves use top-level field patches so a reminder feed refresh cannot overwrite a
-simultaneous subscription, article-state, translation, or profile change.
+The main data schema is version 8 and carries a monotonic revision. The current
+browser sends scoped changes with their edit bases. Legacy clients retain
+top-level replacement semantics for each field in an unversioned patch.
 Data, settings, and reminder state have separate owner-token locks; writes use
 temporary files, fsync, atomic replacement, and a last-known-good backup. User
 records are never silently removed to satisfy an in-memory item cap.

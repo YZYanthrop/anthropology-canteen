@@ -17,8 +17,8 @@ async function open(data, opts = {}) {
     await rm(primary + '.backup', { force: true });
     await writeFile(primary, JSON.stringify(data));
   }
-  const ctx = await browser.newContext({ viewport: { width: opts.width || 1366, height: 768 }, serviceWorkers: 'block' });
-  clients.push(ctx);
+  const ctx = opts.context ?? await browser.newContext({ viewport: { width: opts.width || 1366, height: 768 }, serviceWorkers: 'block' });
+  if (!opts.context) clients.push(ctx);
   const page = await ctx.newPage();
   if (opts.legacy) {
     await page.addInitScript((data) => {
@@ -32,6 +32,15 @@ async function open(data, opts = {}) {
   }
   page.setDefaultTimeout(12000);
   page.on('pageerror', e => errors.push(e.message));
+  if (opts.concurrentLegacy) {
+    opts.responses = [];
+    page.on('response', response => {
+      const path = new URL(response.url()).pathname;
+      if (['/api/local-data', '/api/feed'].includes(path)) {
+        opts.responses.push([path, response.request().method(), response.status()]);
+      }
+    });
+  }
   await page.route('**/*', async (route) => {
     const r = route.request(), u = new URL(r.url()), path = u.pathname;
     if (u.origin !== url)
@@ -62,6 +71,16 @@ async function open(data, opts = {}) {
       const status = opts.readError;
       opts.readError = false;
       return route.fulfill({ status, json: { message: 'fixture' } });
+    }
+    if (path === '/api/local-data' && r.method() === 'PATCH' && opts.pauseSave) {
+      opts.saving = true;
+      await opts.pauseSave;
+    }
+    if (path === '/api/local-data' && r.method() === 'PATCH' && opts.loseAck) {
+      // The server committed the request, but the page never saw its ACK.
+      opts.loseAck = false;
+      opts.committed = (await route.fetch()).status();
+      return route.abort('connectionreset');
     }
     if (path === '/api/local-data' && r.method() === 'PATCH' && opts.writeError) {
       failed++;
@@ -290,7 +309,13 @@ for (const concurrentLegacy of [false, true]) {
     assert.ok(await p.evaluate(() => localStorage.getItem('anthropology-canteen.subscriptions.v1')));
     if (concurrentLegacy) {
       assert.ok((await disk()).states.p1.saved);
-      await until(async () => !!(await disk()).feed);
+      await until(async () => !!(await disk()).feed).catch(async error => {
+        assert.fail(JSON.stringify({
+          error: error.message, calls: opts.responses,
+          alerts: await p.getByRole('alert').allTextContents(),
+          state: await p.locator('.sidebar-note').allTextContents(),
+        }));
+      });
     } else {
       assert.equal(opts.writes || 0, 0);
       assert.deepEqual((await disk()).states, {});
@@ -500,6 +525,231 @@ test('D04 two live pages preserve saved, read and archive', async () => {
   const after = await local();
   assert.ok(after.states.p1?.saved && after.states.p2?.read && after.articleArchive.p1);
 });
+
+test('D09 pending save cannot announce success or silently abandon work on close', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const opts = { pauseSave: promise };
+  try {
+    const p = await open(journalData(), opts);
+    await journals(p);
+    await p.getByText('× 忽略', { exact: true }).first().click();
+    await until(() => opts.saving);
+    const announced = p.getByText('已忽略这篇文章', { exact: true });
+    assert.equal(await announced.count(), 0);
+    assert.ok(await p.getByText(/正在保存到当前文件夹/).isVisible());
+    assert.equal(await p.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), false);
+    assert.deepEqual((await disk()).states, {});
+    resolve();
+    await announced.waitFor();
+    assert.ok((await disk()).states.p1.ignored);
+    assert.equal(await p.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), true);
+    await action(() => p.getByRole('button', { name: '撤销' }).click());
+    assert.equal((await disk()).states.p1.ignored, false);
+  } finally {
+    resolve();
+  }
+});
+
+function waitForPatch(page, field) {
+  return page.waitForResponse(response => {
+    const request = response.request();
+    return request.url().endsWith('/api/local-data') && request.method() === 'PATCH'
+      && Object.hasOwn(request.postDataJSON().patch, field);
+  });
+}
+
+test('D04 tabs editing the same work keep independent flags and its archive', async () => {
+  const p = await open(journalData()), q = await open(undefined, { context: p.context() });
+  await journals(p);
+  await journals(q);
+  await action(() => p.getByText('♡ 收藏', { exact: true }).first().click());
+  await action(() => q.getByText('✓ 标为已读', { exact: true }).first().click());
+  for (const data of [await disk(), await local(), await restart()]) {
+    assert.deepEqual(data.states.p1, { saved: true, ignored: false, read: true });
+    assert.equal(data.articleArchive.p1.title, 'Fieldwork 1');
+  }
+  // Tab p still has the original read flag. Removing its saved flag must
+  // preserve q's decision and remove the now unnecessary snapshot.
+  await action(() => p.getByText('♥ 已收藏', { exact: true }).first().click());
+  const after = await restart();
+  assert.deepEqual(after.states.p1, { saved: false, ignored: false, read: true });
+  assert.equal(after.articleArchive.p1, undefined);
+});
+
+test('D04 tabs removing different follows do not resurrect a stale list or replace its feed', async () => {
+  const d = fixture(2, 1);
+  const p = await open(d), q = await open(undefined, { context: p.context() });
+  const remove = async (page, number) => {
+    const result = waitForPatch(page, 'feed');
+    await page.getByRole('button', { name: '取消关注 Person ' + number, exact: true }).press('Enter');
+    return result;
+  };
+  assert.equal((await remove(p, 1)).status(), 200);
+  const latest = await disk();
+  assert.deepEqual(latest.subscriptions.scholar.map(s => s.subscriptionId), ['openalex:A2']);
+  assert.equal(latest.feed.coverage.length, 2);
+  const obsolete = await remove(q, 2);
+  for (const after of [await disk(), await local(), await restart()]) {
+    assert.deepEqual(after.subscriptions.scholar, []);
+    assert.deepEqual(after.subscriptions.journal, d.subscriptions.journal);
+    assert.deepEqual(after.feed, latest.feed);
+  }
+  assert.equal(obsolete.status(), 409);
+});
+
+test('D04 a delayed tab cannot overwrite a newer refresh of the same follows', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const opts = { hold: promise };
+  try {
+    const p = await open(journalData(), opts), q = await open(undefined, { context: p.context() });
+    await refresh(p);
+    await until(() => opts.waiting);
+    await action(() => refresh(q));
+    const latest = await disk();
+    assert.equal(latest.feed.coverage.length, 2);
+    const latePatch = waitForPatch(p, 'feed');
+    resolve();
+    const response = await latePatch;
+    assert.deepEqual(await disk(), latest);
+    assert.equal(response.status(), 409);
+  } finally {
+    resolve();
+  }
+});
+
+test('D04 a legacy client can change the feed without advancing its timestamp', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const opts = { hold: promise };
+  try {
+    const p = await open(journalData(), opts);
+    await refresh(p);
+    await until(() => opts.waiting);
+    const { feed } = await local();
+    feed.items[0].title = 'Previously confirmed correction';
+    await local({ patch: { feed } }, 'PATCH');
+    const latest = await disk();
+    const latePatch = waitForPatch(p, 'feed');
+    resolve();
+    assert.equal((await latePatch).status(), 409);
+    assert.deepEqual(await disk(), latest);
+    await p.getByRole('button', { name: '重新读取' }).waitFor();
+  } finally {
+    resolve();
+  }
+});
+
+test('D04 D09 conflicting translation offers reread and keeps a later independent action', async () => {
+  const d = journalData();
+  d.feed.items[0].abstract = 'A field study.';
+  const p = await open(d);
+  await journals(p);
+  // Existing PATCH clients can change the same translation while the page
+  // remains open. The compiled translation route returns a different value.
+  const winner = '先前已确认的译文';
+  await local({ patch: { translations: { p1: winner } } }, 'PATCH');
+  const before = await disk();
+  const result = waitForPatch(p, 'translations');
+  await p.getByRole('button', { name: '一键翻译中文' }).click();
+  assert.equal((await result).status(), 409);
+  assert.deepEqual(await disk(), before);
+  await p.getByText(/未保存|尚未写入/).first().waitFor();
+  const reread = p.getByRole('button', { name: /重新读取/ });
+  await reread.waitFor();
+  await p.getByText('✓ 标为已读', { exact: true }).last().click();
+  const reloaded = p.waitForResponse(r => r.url().endsWith('/api/local-data') && r.request().method() === 'GET');
+  p.once('dialog', dialog => dialog.accept());
+  await reread.click();
+  assert.equal((await reloaded).status(), 200);
+  await journals(p);
+  await p.getByText(winner, { exact: true }).waitFor();
+  const final = await restart();
+  assert.deepEqual(final.translations, { p1: winner });
+  assert.equal(final.states.p2.read, true);
+});
+
+test('D09 failed profile cache write is visible and retriable without a follow change', async () => {
+  const d = fixture(1);
+  Object.assign(d.subscriptions.scholar[0], {
+    label: 'Alex Lee', subscriptionId: 'openalex:A123', openAlexIds: ['A123'],
+  });
+  const opts = { writeError: 500 };
+  const p = await open(d, opts);
+  const before = await local();
+  const response = waitForPatch(p, 'scholarProfiles');
+  await p.getByRole('button', { name: '查看 Alex Lee 的全部发表' }).click();
+  assert.equal((await response).status(), 500);
+  assert.deepEqual((await disk()).scholarProfiles, {});
+  await p.getByText(/未保存|尚未写入/).first().waitFor({ timeout: 3000 });
+  const retry = p.getByRole('button', { name: /重试保存|重新保存/ });
+  opts.writeError = false;
+  await action(() => retry.click());
+  await retry.waitFor({ state: 'hidden' });
+  const savedProfile = await restart();
+  assert.deepEqual(savedProfile.subscriptions, before.subscriptions);
+  const profiles = Object.values(savedProfile.scholarProfiles);
+  assert.equal(profiles.length, 1);
+  assert.deepEqual(profiles[0].candidate.openAlexIds, ['A123']);
+});
+
+test('D09 retry after lost acknowledgement cannot repeat the write or erase another tab', async () => {
+  const opts = { loseAck: true };
+  const p = await open(journalData(), opts);
+  await journals(p);
+  await p.getByText('♡ 收藏', { exact: true }).first().click();
+  await until(() => opts.committed);
+  assert.equal(opts.committed, 200);
+  assert.equal((await disk()).states.p1.saved, true);
+  const retry = p.getByRole('button', { name: /重试保存|重新保存/ });
+  await retry.waitFor({ timeout: 3000 });
+  const q = await open(undefined, { context: p.context() });
+  await journals(q);
+  await action(() => q.getByText('✓ 标为已读', { exact: true }).last().click());
+  const latest = await disk();
+  assert.ok(latest.states.p1.saved && latest.articleArchive.p1 && latest.states.p2.read);
+  const backup = await disk(primary + '.backup');
+  assert.equal(backup.revision, latest.revision - 1);
+  await action(() => retry.click());
+  await retry.waitFor({ state: 'hidden' });
+  assert.deepEqual(await disk(), latest, 'no additional revision or flag change');
+  assert.deepEqual(await disk(primary + '.backup'), backup, 'no extra backup rotation');
+});
+
+test('D09 an uncertain save cannot undo a later explicit cancellation on retry', async () => {
+  const opts = { loseAck: true };
+  const p = await open(journalData(), opts);
+  await journals(p);
+  await p.getByText('♡ 收藏', { exact: true }).first().click();
+  const retry = p.getByRole('button', { name: '重试保存' });
+  await retry.waitFor({ timeout: 3000 });
+  const q = await open(undefined, { context: p.context() });
+  await journals(q);
+  await action(() => q.getByText('♥ 已收藏', { exact: true }).first().click());
+  const latest = await disk();
+  assert.equal(latest.states.p1.saved, false);
+  const response = waitForPatch(p, 'states');
+  await retry.click();
+  assert.equal((await response).status(), 409);
+  assert.deepEqual(await disk(), latest);
+  await p.getByRole('button', { name: '重新读取' }).waitFor();
+});
+
+for (const code of [403, 409]) {
+  test('D09 unresolved session or recovery error ' + code + ' is not a conflicting edit', async () => {
+    const opts = { writeError: code };
+    const p = await open(journalData(), opts);
+    await journals(p);
+    const response = waitForPatch(p, 'states');
+    await p.getByText('♡ 收藏', { exact: true }).first().click();
+    assert.equal((await response).status(), code);
+    await p.getByText(code === 403 ? /会话已失效/ : /正在迁移或等待恢复/).first().waitFor({ timeout: 2500 });
+    assert.equal(await p.getByRole('button', { name: '重新读取' }).count(), 0);
+    assert.deepEqual((await disk()).states, {});
+    opts.writeError = false;
+    await action(() => p.getByRole('button', { name: '重试保存' }).click());
+    assert.ok((await disk()).states.p1.saved);
+  });
+}
+
 for (const code of [413, 500, 503])
   test('D09 failed write ' + code + ' retains pending action for retry', async () => {
     const opts = { writeError: code }, start = failed;

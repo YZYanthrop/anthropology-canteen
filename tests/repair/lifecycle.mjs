@@ -187,7 +187,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
   const state = { ...utils.emptyReminderState(), lastAttemptAt: previous, lastSuccessfulCheckAt: previous, lastResult: "no-updates" };
   await put(ledger, state);
 
-  async function client(module = api) {
+  async function client(module = api, endpoint = "/api/reminders/") {
     const server = module.createAnthropologyServer();
     clients.push(server);
     server.listen(0, "127.0.0.1");
@@ -195,7 +195,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
     const origin = "http://127.0.0.1:" + server.address().port;
     const { sessionToken } = await (await rawFetch(origin + "/api/runtime-status")).json();
     assert.ok(sessionToken);
-    return (action, method = "POST", body) => rawFetch(origin + "/api/reminders/" + action, {
+    return (action, method = "POST", body) => rawFetch(origin + endpoint + action, {
       method, body: body && JSON.stringify(body),
       headers: { "x-anthropology-canteen-session": sessionToken, "content-type": "application/json" },
     });
@@ -233,6 +233,85 @@ test("R01: worker cannot establish a baseline for a subscription added during lo
   assert.equal(ledger.baselineComplete, false);
   assert.equal(ledger.lastSuccessfulCheckAt, previous);
 });
+
+for (const change of ["newer feed", "legacy cache edit", "new subscription", "refollow", "expanded lookup", "article fields only"]) {
+  test("D04: delayed reminder lookup respects foreground " + change, async (t) => {
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const f = await fixture(t, { provider: async () => {
+      started.resolve();
+      await resume.promise;
+      return Response.json({ results: [] });
+    } });
+    const request = await f.client(f.api, "/api/");
+    const base = await (await request("local-data", "GET")).json();
+    const run = f.run();
+    let foreground;
+    try {
+      await Promise.race([started.promise, run.then(() => assert.fail("Worker skipped the provider"))]);
+      const article = {
+        id: "p1", title: "Foreground work", publishedAt: "2025-06-10",
+        matches: [{ kind: "scholar", label: "Person 1", subscriptionId: "openalex:A1" }],
+      };
+      const patch = {
+        states: { p1: { saved: true, read: true } },
+        articleArchive: { p1: article },
+        translations: { p1: "保留前台译文" },
+      };
+      if (change === "newer feed") {
+        patch.feed = { ...base.feed, updatedAt: new Date().toISOString(), items: [article] };
+      } else if (change === "legacy cache edit") {
+        // An older client can edit a cached record without changing the check time.
+        patch.feed = { ...base.feed, items: [article] };
+      } else if (change === "new subscription") {
+        patch.subscriptions = { ...base.subscriptions, scholar: scholars(2) };
+      } else if (change === "expanded lookup") {
+        patch.subscriptions = { ...base.subscriptions,
+          scholar: [{ ...base.subscriptions.scholar[0], openAlexIds: ["A1", "A2"] }] };
+      } else if (change === "refollow") {
+        patch.subscriptions = { ...base.subscriptions,
+          scholar: [{ ...base.subscriptions.scholar[0], followedAt: "2025-01-01T00:00:00.000Z" }] };
+      }
+      const body = change === "legacy cache edit" ? { patch } : { base, patch };
+      const reply = await request("local-data", "PATCH", body);
+      assert.equal(reply.status, 200);
+      foreground = await disk(f.primary);
+      assert.equal(foreground.revision, base.revision + 1);
+      if (patch.feed) assert.equal(foreground.feed.items[0].id, article.id);
+      if (patch.subscriptions) {
+        const identities = (list) => list.scholar.map((item) => [item.subscriptionId, item.followedAt, item.openAlexIds]);
+        assert.deepEqual(identities(foreground.subscriptions), identities(patch.subscriptions));
+      }
+    } finally {
+      resume.resolve();
+      await run;
+    }
+    assert.equal(f.calls.length, 1);
+    const saved = await disk(f.primary);
+    assert.equal(saved.states.p1.saved && saved.states.p1.read, true);
+    assert.equal(saved.articleArchive.p1.title, "Foreground work");
+    assert.equal(saved.translations.p1, "保留前台译文");
+    assert.deepEqual(saved.subscriptions, foreground.subscriptions);
+    const ledger = await disk(f.ledger);
+    if (["new subscription", "refollow", "expanded lookup"].includes(change)) {
+      const unchecked = change === "new subscription" ? "openalex:A2" : "openalex:A1";
+      assert.notEqual(ledger.baselines["scholar:" + unchecked]?.ready, true);
+      assert.equal(ledger.baselineComplete, false);
+      assert.equal(ledger.lastSuccessfulCheckAt, previous);
+    } else {
+      assert.equal(ledger.baselines["scholar:openalex:A1"].ready, true);
+    }
+    if (change === "article fields only") {
+      // An unrelated write must not suppress a legitimate cache update.
+      assert.equal(saved.revision, foreground.revision + 1);
+      assert.notEqual(saved.feed.updatedAt, base.feed.updatedAt);
+      assert.equal(saved.feed.coverage[0].subscriptionId, "openalex:A1");
+    } else {
+      assert.deepEqual(saved.feed, foreground.feed);
+      assert.equal(saved.revision, foreground.revision);
+    }
+  });
+}
 
 test("R01: actual worker baselines include the works outside the first 120 display rows", async (t) => {
   const f = await fixture(t, { count: 15, provider: (url) => {

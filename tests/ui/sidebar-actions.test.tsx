@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import Home from "../../app/page";
+import { applyLocalPatch } from "./local-patch";
 import { browserFixture } from "../browser/fixture.mjs";
 
 function installApi(initial = browserFixture()) {
@@ -13,7 +14,7 @@ function installApi(initial = browserFixture()) {
     let value: unknown;
     if (url === "/api/runtime-status") value = { sessionToken: "test-session" };
     else if (url === "/api/local-data") {
-      if (init?.method === "PATCH") data = { ...data, ...JSON.parse(String(init.body)).patch, revision: data.revision + 1 };
+      if (init?.method === "PATCH") data = applyLocalPatch(data, init);
       value = data;
     } else if (url === "/api/local-settings") value = { version: 3, openAlexConfigured: false };
     else if (url === "/api/reminders/status") value = { config: { enabled: false } };
@@ -34,6 +35,7 @@ test("100 follows: cancel only the selected stable identity, keep state and move
   const api = installApi(initial);
   const user = userEvent.setup();
   render(<Home />);
+  await screen.findByRole("button", { name: "添加关注项" });
   const sidebar = screen.getByRole("complementary", { name: "关注与筛选" });
   const duplicateButtons = await within(sidebar).findAllByRole("button", { name: `取消关注 ${initial.subscriptions.scholar[0].label}` });
   expect(sidebar.querySelectorAll(".subscription-name")).toHaveLength(100);
