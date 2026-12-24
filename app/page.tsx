@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { journalForMatch, journalId } from "./lib/journal";
 import { updateSummary, type UpdateAttempt } from "./lib/update-summary";
 import {
   comparePublicationDates,
@@ -557,12 +558,7 @@ function articlePublishedSinceFollow(
         : false;
     }
     if (match.kind === "journal") {
-      const journal = subscriptions.journal.find(
-        (item) =>
-          (match.subscriptionId &&
-            item.issn.toLowerCase() === match.subscriptionId.toLowerCase()) ||
-          item.label.toLowerCase() === match.label.toLowerCase(),
-      );
+      const journal = journalForMatch(subscriptions.journal, match);
       return journal
         ? publicationIsAfterFollow(
             {
@@ -1274,15 +1270,16 @@ function migrateFeedKeywordMatches(
       ...article,
       matches: article.matches.map((match) => {
         if (match.kind !== "keyword") return match;
-        const normalized = canonicalKeywordRoot(match.label);
+        const normalized = canonicalKeywordRoot(match.subscriptionId || match.label);
         const group = keywordGroups.find(
           (candidate) =>
             candidate.root === normalized ||
-            candidate.variants.includes(match.label.toLowerCase()),
+            (!match.subscriptionId && candidate.variants.includes(match.label.toLowerCase())),
         );
         return group
           ? {
               ...match,
+              subscriptionId: group.root,
               label: keywordGroupLabel(group),
               terms: group.variants,
             }
@@ -1523,6 +1520,7 @@ export default function Home() {
   const overviewFeedRef = useRef<FeedResponse | null>(null);
   const saveQueueRef = useRef(Promise.resolve());
   const noticeTimerRef = useRef<number | undefined>(undefined);
+  const feedRequestRef = useRef<AbortController | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchRequestRef = useRef(0);
   const profileRequestRef = useRef(0);
@@ -1671,6 +1669,8 @@ export default function Home() {
     return () => {
       cancelled = true;
       readyRef.current = false;
+      feedRequestRef.current?.abort();
+      profileRequestRef.current += 1;
     };
     // Retry only on explicit request, never on a change to the loaded data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2032,7 +2032,12 @@ export default function Home() {
     sourceSubscriptions = subscriptions,
     cachedFeed: FeedResponse | null | undefined = undefined,
   ) {
-    if (!readyRef.current) return;
+    if (!readyRef.current || localDataRef.current.subscriptions !== sourceSubscriptions) return;
+    feedRequestRef.current?.abort();
+    const controller = new AbortController();
+    feedRequestRef.current = controller;
+    const current = () => readyRef.current && feedRequestRef.current === controller &&
+      localDataRef.current.subscriptions === sourceSubscriptions && !controller.signal.aborted;
     setLoading(true);
     setUpdateAttempt("checking");
     setAttemptCoverage([]);
@@ -2046,28 +2051,21 @@ export default function Home() {
           subscriptions: sourceSubscriptions,
           historyScholar: scholar,
         }),
+        signal: controller.signal,
       });
       const data = safeFeed(await response.json());
+      if (!current()) return;
       if (!response.ok) {
         if (data) setAttemptCoverage(data.coverage || []);
         throw new Error("feed unavailable");
       }
       if (!data) throw new Error("feed unavailable");
-      const resolvedSubscriptions = Array.isArray(data.scholars)
-        ? {
-            ...sourceSubscriptions,
-            scholar: safeSubscriptions({
-              journal: [],
-              scholar: data.scholars,
-              keyword: [],
-            }).scholar,
-          }
-        : sourceSubscriptions;
+      // Feed results describe a check. Only explicit follow operations write
+      // subscriptions, including during startup and provider degradation.
       setFeed(data);
       if (!scholar) overviewFeedRef.current = data;
       setAttemptCoverage(data.coverage || []);
       setUpdateAttempt("complete");
-      setSubscriptions(resolvedSubscriptions);
       const nextArchive = reconcileArticleArchive(
         localDataRef.current.states,
         localDataRef.current.articleArchive,
@@ -2076,17 +2074,17 @@ export default function Home() {
       setArticleArchive(nextArchive);
       void persistLocalData({
         feed: data,
-        subscriptions: resolvedSubscriptions,
         articleArchive: nextArchive,
       });
       if (force) {
         showNotice(updateSummary(
           data.coverage || [],
           "complete",
-          sourceSubscriptions.scholar.length + sourceSubscriptions.journal.length > 0,
+          sourceSubscriptions,
         ).title);
       }
     } catch {
+      if (!current()) return;
       setUpdateAttempt("failed");
       const cached =
         cachedFeed === undefined ? localDataRef.current.feed : cachedFeed;
@@ -2097,11 +2095,19 @@ export default function Home() {
         setError("暂时无法读取学术数据，请稍后再试。");
       }
     } finally {
-      setLoading(false);
+      if (current()) {
+        feedRequestRef.current = null;
+        setLoading(false);
+      }
     }
   }
 
   function saveSubscriptions(next: Subscriptions) {
+    feedRequestRef.current?.abort();
+    feedRequestRef.current = null;
+    setLoading(false);
+    setUpdateAttempt("idle");
+    setAttemptCoverage(null);
     setSubscriptions(next);
     void persistLocalData({ subscriptions: next });
   }
@@ -2334,75 +2340,6 @@ export default function Home() {
     );
   }
 
-  function persistEnrichedScholar(result: SearchResult) {
-    const index = subscriptions.scholar.findIndex((item) =>
-      scholarRecordsMatch(result, item),
-    );
-    if (index < 0) return;
-    const current = subscriptions.scholar[index];
-    const enriched = scholarFromResult(result);
-    enriched.subscriptionId = current.subscriptionId;
-    enriched.followedAt = current.followedAt;
-    enriched.identityCheckedAt = new Date().toISOString();
-    enriched.aliases = [...new Set([
-      ...(current.aliases || []),
-      current.label,
-      ...(enriched.aliases || []),
-    ])].filter(
-      (label) =>
-        normalizeScholarName(label) !==
-        normalizeScholarName(enriched.label),
-    );
-    const confirmedOpenAlexIds = enriched.openAlexIds.length
-      ? enriched.openAlexIds
-      : current.openAlexIds;
-    const confirmedSemanticIds = (enriched.semanticScholarIds || []).length
-      ? enriched.semanticScholarIds || []
-      : current.semanticScholarIds || [];
-    enriched.quarantinedOpenAlexIds = [...new Set([
-      ...(current.quarantinedOpenAlexIds || []),
-      ...current.openAlexIds.filter(
-        (id) => !confirmedOpenAlexIds.includes(id),
-      ),
-    ])];
-    enriched.quarantinedSemanticScholarIds = [...new Set([
-      ...(current.quarantinedSemanticScholarIds || []),
-      ...(current.semanticScholarIds || []).filter(
-        (id) => !confirmedSemanticIds.includes(id),
-      ),
-    ])];
-    enriched.openAlexIds = [...new Set(confirmedOpenAlexIds)];
-    enriched.semanticScholarIds = [...new Set(confirmedSemanticIds)];
-    enriched.identityNeedsReview = false;
-    enriched.institutions = [...new Set([
-      current.institution,
-      ...(current.institutions || []),
-      enriched.institution,
-      ...(enriched.institutions || []),
-    ])];
-    enriched.institutionalProfileUrl =
-      enriched.institutionalProfileUrl ||
-      current.institutionalProfileUrl;
-    enriched.institutionalProfileVerifiedAt =
-      enriched.institutionalProfileVerifiedAt ||
-      current.institutionalProfileVerifiedAt;
-    enriched.institutionalEvidence = [...new Set([
-      ...(current.institutionalEvidence || []),
-      ...(enriched.institutionalEvidence || []),
-    ])];
-    enriched.verifiedWorkDois = [...new Set([
-      ...(current.verifiedWorkDois || []),
-      ...(enriched.verifiedWorkDois || []),
-    ])];
-    enriched.mergeEvidence = [...new Set([
-      ...(current.mergeEvidence || []),
-      ...(enriched.mergeEvidence || []),
-    ])];
-    const nextScholars = [...subscriptions.scholar];
-    nextScholars[index] = enriched;
-    saveSubscriptions({ ...subscriptions, scholar: nextScholars });
-  }
-
   function followScholar(result: SearchResult, closeModal = true) {
     if (isScholarFollowed(result)) {
       showNotice("这位学者已经在关注列表中");
@@ -2570,7 +2507,7 @@ export default function Home() {
             ]),
           ],
         };
-        persistEnrichedScholar(enrichedCandidate);
+        // Viewing a profile updates its cache only. A follow is an explicit action.
         saveCachedProfile(
           enrichedCandidate,
           data.works || enrichedCandidate.representativeWorks || [],
@@ -2714,7 +2651,7 @@ export default function Home() {
       saveSubscriptions(next);
       void loadFeed(false, historyScholar, next);
     } else if (addKind === "journal" && result) {
-      if (subscriptions.journal.some((item) => item.issn === result.value)) {
+      if (subscriptions.journal.some((item) => journalId(item.issn) === journalId(result.value))) {
         showNotice("这本期刊已经在关注列表中");
         return;
       }
@@ -2744,11 +2681,18 @@ export default function Home() {
   }
 
   function removeSubscription(kind: MatchKind, label: string, id?: string) {
+    if (kind === "journal" &&
+        (!id || subscriptions.journal.filter((item) => journalId(item.issn) === id).length !== 1)) {
+      showError("无法唯一确认这本期刊的 ISSN，请先核对期刊资料。");
+      return;
+    }
+    profileRequestRef.current += 1;
+    setProfileLoading(false);
     const next: Subscriptions =
       kind === "journal"
         ? {
             ...subscriptions,
-            journal: subscriptions.journal.filter((item) => item.label !== label),
+            journal: subscriptions.journal.filter((item) => journalId(item.issn) !== id),
           }
         : kind === "scholar"
           ? {
@@ -2763,7 +2707,7 @@ export default function Home() {
           : {
               ...subscriptions,
               keyword: subscriptions.keyword.filter(
-                (item) => keywordGroupLabel(item) !== label,
+                (item) => item.root !== id,
               ),
             };
     saveSubscriptions(next);
@@ -2786,6 +2730,8 @@ export default function Home() {
     label: string,
     id?: string,
   ) {
+    profileRequestRef.current += 1;
+    setProfileLoading(false);
     setProfile(null);
     setFilter(kind);
     setActiveSubscription({ kind, label, id });
@@ -2796,6 +2742,8 @@ export default function Home() {
   }
 
   async function selectFilter(nextFilter: Filter) {
+    profileRequestRef.current += 1;
+    setProfileLoading(false);
     setProfile(null);
     setFilter(nextFilter);
     setActiveSubscription(null);
@@ -2874,7 +2822,11 @@ export default function Home() {
         !article.matches.some(
           (match) =>
             match.kind === activeSubscription.kind &&
-            match.label === activeSubscription.label,
+            (match.kind === "journal"
+              ? journalId(journalForMatch(subscriptions.journal, match)?.issn) === activeSubscription.id
+              : activeSubscription.id && match.subscriptionId
+                ? activeSubscription.id === match.subscriptionId
+                : match.label === activeSubscription.label),
         )
       ) {
         return false;
@@ -2896,7 +2848,7 @@ export default function Home() {
       { ...articlePublication(a), id: a.id },
       { ...articlePublication(b), id: b.id },
     ));
-  }, [activeSubscription, articleArchive, feed, filter, query, states]);
+  }, [activeSubscription, articleArchive, feed, filter, query, states, subscriptions.journal]);
 
   const isScholarOverview = !activeSubscription && filter === "all";
   const scholarCards = useMemo(() => {
@@ -3004,14 +2956,26 @@ export default function Home() {
   const ignoredCount = Object.values(states).filter(
     (state) => state.ignored,
   ).length;
+  const journalItems = useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const { label } of subscriptions.journal) {
+      if (seen.has(label)) duplicates.add(label);
+      seen.add(label);
+    }
+    return subscriptions.journal.map(({ issn, label }) => ({
+      id: journalId(issn),
+      label: duplicates.has(label) ? label + " · " + issn : label,
+    }));
+  }, [subscriptions.journal]);
   const healthCoverage = attemptCoverage ?? feed?.coverage ?? [];
   const update = updateSummary(
     healthCoverage,
     updateAttempt,
-    subscriptions.scholar.length + subscriptions.journal.length > 0,
+    subscriptions,
   );
   const failedProviders = [...new Set(
-    healthCoverage.flatMap((entry) =>
+    update.coverage.flatMap((entry) =>
       entry.providers
         .filter((provider) => provider.status === "failed")
         .map((provider) => providerLabel(provider.provider)),
@@ -3291,32 +3255,29 @@ export default function Home() {
             />
             <SubscriptionGroup
               title="期刊"
-              items={subscriptions.journal.map((item) => ({
-                id: item.label,
-                label: item.label,
-              }))}
+              items={journalItems}
               kind="journal"
-              activeId={activeSubscription?.label}
+              activeId={activeSubscription?.kind === "journal" ? activeSubscription.id : undefined}
               onSelect={(item) =>
-                void selectSubscription("journal", item.label)
+                void selectSubscription("journal", item.label, item.id)
               }
               onRemove={(item) =>
-                removeSubscription("journal", item.label)
+                removeSubscription("journal", item.label, item.id)
               }
             />
             <SubscriptionGroup
               title="关键词"
               items={subscriptions.keyword.map((item) => ({
-                id: keywordGroupLabel(item),
+                id: item.root,
                 label: keywordGroupLabel(item),
               }))}
               kind="keyword"
-              activeId={activeSubscription?.label}
+              activeId={activeSubscription?.kind === "keyword" ? activeSubscription.id : undefined}
               onSelect={(item) =>
-                void selectSubscription("keyword", item.label)
+                void selectSubscription("keyword", item.label, item.id)
               }
               onRemove={(item) =>
-                removeSubscription("keyword", item.label)
+                removeSubscription("keyword", item.label, item.id)
               }
             />
           </section>
@@ -4745,12 +4706,14 @@ function UpdateDetails({ update, failedProviders, lastSuccessfulUpdate }: {
     <div className="update-details">
       <p>{update.title}</p>
       <p>上次成功取得数据：{lastSuccessfulUpdate}</p>
+      {update.showUnchecked && <p>未检查：{update.counts.unchecked} 项</p>}
       {update.showResults && <>
         <p>检查对象：关注的学者和期刊</p>
         <ul>
           <li>已完成检查：{update.counts.success} 项</li>
           <li>部分来源暂时无法查询：{update.counts.partial} 项</li>
           <li>{update.failedLabel}：{update.counts.failed} 项</li>
+          <li>未检查：{update.counts.unchecked} 项</li>
         </ul>
         {failedProviders.length > 0 && <p>暂时无法查询的数据来源：{failedProviders.join("、")}</p>}
         <p className="update-explanation">完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。</p>

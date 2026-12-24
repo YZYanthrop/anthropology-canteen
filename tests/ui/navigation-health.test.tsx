@@ -202,6 +202,10 @@ describe("Slice B navigation and update health", () => {
     const user = userEvent.setup();
     const successfulAt = new Date().toISOString();
     const initial = createLocalData({
+      subscriptions: {
+        journal: [{ issn: "0091-2131", label: "Ethos", followedAt: scholars[0].followedAt }],
+        scholar: scholars, keyword: [],
+      },
       feed: {
         items: [article("cached")],
         updatedAt: successfulAt,
@@ -228,8 +232,8 @@ describe("Slice B navigation and update health", () => {
           },
           {
             kind: "scholar",
-            subscriptionId: "semantic:S1",
-            label: "Failed Scholar",
+            subscriptionId: scholars[1].subscriptionId,
+            label: scholars[1].label,
             status: "failed",
             providers: [{ provider: "semanticScholar", status: "failed" }],
           },
@@ -295,6 +299,9 @@ describe("Slice B navigation and update health", () => {
         status, providers: status === "partial"
           ? [{ provider: "openalex", status: "success" }, { provider: "crossref", status: "failed" }]
           : [{ provider: "openalex", status: "success" }],
+      }, {
+        kind: "scholar", subscriptionId: scholars[1].subscriptionId, label: scholars[1].label,
+        status: "success", providers: [{ provider: "openalex", status: "success" }],
       }],
     }));
     const message = status === "partial"
@@ -306,6 +313,24 @@ describe("Slice B navigation and update health", () => {
       summary.querySelector(".update-details")?.textContent,
     );
     expect(within(summary).queryByText(/Semantic Scholar/)).toBeNull();
+  });
+
+  test.each([{ indices: [] }, { indices: [0] }, { indices: [0, 0] }, { indices: [0, 100] }])("missing or repeated coverage cannot be reported as complete (%#)", async ({ indices }) => {
+    const initial = createLocalData();
+    const user = userEvent.setup();
+    installApi(initial, { refresh: async () => jsonResponse({
+      ...initial.feed, items: [],
+      coverage: indices.map((i) => ({
+        kind: "scholar", subscriptionId: scholars[i]?.subscriptionId ?? "unfollowed", label: scholars[i]?.label ?? "Old",
+        status: "success", providers: [{ provider: "openalex", status: "success" }],
+      })),
+    }) });
+    render(<Home />);
+    await user.click(await screen.findByRole("button", { name: "检查更新" }));
+    const summary = within(screen.getByRole("region", { name: "更新情况摘要" }));
+    expect(await summary.findByText("未检查：" + (indices.length ? 1 : 2) + " 项")).toBeVisible();
+    expect(summary.getByText("已完成检查：" + (indices.length ? 1 : 0) + " 项")).toBeVisible();
+    expect(summary.queryByText(/本次已完成检查/)).toBeNull();
   });
 
   test("network failure clears previous provider outcomes but preserves saved data", async () => {

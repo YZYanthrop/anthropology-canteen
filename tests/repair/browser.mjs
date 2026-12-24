@@ -67,6 +67,15 @@ async function open(data, opts = {}) {
       failed++;
       return route.fulfill({ status: opts.writeError, json: { message: 'fixture' } });
     }
+    if (path === '/api/scholar-profile' && opts.holdProfile) {
+      // Hold only the completed response from the compiled local route.
+      const response = await route.fetch();
+      opts.profileStatus = response.status();
+      await opts.holdProfile;
+      await route.fulfill({ response }).catch(() => {});
+      opts.profileDone = true;
+      return;
+    }
     if (path === '/api/feed' && opts.hold && r.postDataJSON().subscriptions.scholar.length === 1) {
       const response = await route.fetch();
       opts.waiting = true;
@@ -159,6 +168,51 @@ for (const [n, j, k] of [[10, 0, 0], [30, 20, 30], [31, 21, 31], [60, 25, 40], [
     assert.ok(metrics.calls >= n + j);
   });
 }
+
+test('D01 add 31st scholar then remove the first without losing evidence', async () => {
+  const d = fixture(30);
+  const evidence = {
+    aliases: seq(17, i => 'Alias ' + i),
+    quarantinedOpenAlexIds: seq(41, i => 'A9' + i),
+    quarantinedSemanticScholarIds: seq(41, i => '8' + i),
+    verifiedWorkDois: seq(121, i => '10.1234/known.' + i),
+    institutionalEvidence: seq(13, i => 'Detail ' + i),
+    mergeEvidence: seq(21, i => 'Source ' + i),
+  };
+  Object.assign(d.subscriptions.scholar[1], evidence);
+  d.states.p1 = { saved: true, read: true };
+  d.articleArchive.p1 = article(1);
+  d.translations.p1 = '保留';
+  const p = await open(d, { add: true });
+  await p.getByRole('button', { name: '添加关注项' }).click();
+  await p.locator('.add-search input').fill('First');
+  await p.locator('.scholar-result-actions .primary-button').first().click();
+  await until(async () => (await disk()).feed.coverage.length > 0);
+  const added = await local();
+  const last = added.subscriptions.scholar.at(-1);
+  assert.equal(last.subscriptionId, 'openalex:A81');
+  assert.ok(Number.isFinite(Date.parse(last.followedAt)));
+  const expected = [...d.subscriptions.scholar, last];
+  function check(data, list) {
+    const identity = item => [item.subscriptionId, item.followedAt];
+    assert.deepEqual(data.subscriptions.scholar.map(identity), list.map(identity));
+    assert.deepEqual(data.feed.coverage.map(item => item.subscriptionId).sort(),
+      list.map(item => item.subscriptionId).sort());
+    const second = data.subscriptions.scholar.find(item => item.subscriptionId === 'openalex:A2');
+    for (const [key, values] of Object.entries(evidence)) assert.deepEqual(second[key], values, key);
+    assert.ok(data.states.p1.saved && data.states.p1.read);
+    assert.equal(data.articleArchive.p1.title, 'Fieldwork 1');
+    assert.equal(data.translations.p1, '保留');
+  }
+  check(added, expected);
+  await p.getByRole('button', { name: '取消关注 Person 1', exact: true }).press('Enter');
+  await until(async () => (await disk()).feed.coverage.length === 30);
+  for (const result of [await disk(), await local(), await restart()]) check(result, expected.slice(1));
+  await p.reload({ waitUntil: 'domcontentloaded' });
+  await p.locator('.scholar-card').first().waitFor();
+  assert.equal(await p.locator('.scholar-card').count(), 30);
+  assert.equal(await p.getByRole('button', { name: '取消关注 First', exact: true }).count(), 1);
+});
 
 test('D01 automatic refresh', async () => {
   const d = fixture(31);
@@ -255,6 +309,41 @@ test('D05 same name journals remove only selected ISSN', async () => {
   assert.deepEqual((await local()).subscriptions.journal.map(s => s.issn), ['1000-0002']);
 });
 
+test('D05 filter namesakes independently, preserve the other journal and move focus', async () => {
+  const d = fixture(1, 2);
+  const issues = d.subscriptions.journal;
+  issues[1].followedAt = '2025-02-03T00:00:00.000Z';
+  d.feed.items = issues.map((journal, index) => {
+    journal.label = '同名刊物';
+    const matches = [{ kind: 'journal', label: journal.label, subscriptionId: journal.issn }];
+    return { ...article(index + 1), matches };
+  });
+  d.states.p2 = { saved: true, read: true };
+  d.articleArchive.p2 = d.feed.items[1];
+  d.translations.p2 = '另一刊的译文';
+  const p = await open(d);
+  const rows = p.locator('.subscription-group li').filter({ hasText: '同名刊物' });
+  assert.equal(await rows.count(), 2);
+  for (const index of [0, 1]) {
+    await rows.nth(index).locator('.subscription-name').press('Enter');
+    const titles = p.locator('.article-card h2');
+    await titles.first().waitFor();
+    assert.deepEqual(await titles.allInnerTexts(), ['Fieldwork ' + (index + 1)]);
+    assert.ok((await rows.nth(index).innerText()).includes(issues[index].issn));
+  }
+  await rows.first().locator('.subscription-remove').press('Enter');
+  await until(async () => (await disk()).feed.coverage.length > 0);
+  assert.equal(await rows.count(), 1);
+  assert.ok(await rows.first().locator('.subscription-name').evaluate(el => el === document.activeElement));
+  for (const data of [await local(), await restart()]) {
+    assert.deepEqual(data.subscriptions.journal, [issues[1]]);
+    assert.deepEqual(data.feed.coverage.filter(c => c.kind === 'journal').map(c => c.subscriptionId), [issues[1].issn]);
+    assert.ok(data.states.p2.saved && data.states.p2.read);
+    assert.equal(data.articleArchive.p2.matches[0].subscriptionId, issues[1].issn);
+    assert.equal(data.translations.p2, d.translations.p2);
+  }
+});
+
 test('S01 no cross-card hits or actions for namesakes', async () => {
   const d = fixture(2);
   d.subscriptions.scholar.forEach(s => s.label = 'Same Name');
@@ -300,6 +389,101 @@ for (const earlyError of [false, true])
       release();
     }
   });
+
+for (const earlyError of [false, true]) {
+  test('D03 cancel during update ignores delayed ' + (earlyError ? 'error' : 'success'), async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    const opts = { hold: promise, earlyError };
+    try {
+      const p = await open(fixture(1, 1), opts);
+      await refresh(p);
+      await until(() => opts.waiting);
+      await p.getByRole('button', { name: '取消关注 Person 1', exact: true }).press('Enter');
+      await until(async () => (await disk()).feed.coverage.length === 1);
+      const latest = await disk();
+      assert.equal(latest.feed.coverage[0].subscriptionId, '1000-0001');
+      assert.deepEqual(latest.subscriptions.scholar, []);
+      resolve();
+      await until(() => opts.done);
+      await delay(350);
+      assert.deepEqual(await disk(), latest, 'a stale response must not save another revision');
+      assert.deepEqual((await local()).subscriptions.scholar, []);
+      assert.equal(await p.locator('.scholar-card').count(), 0);
+      assert.equal(await p.getByText(/暂时无法更新|暂时无法读取学术数据/).count(), 0);
+      assert.ok(await p.getByRole('button', { name: '检查更新' }).isEnabled());
+    } finally {
+      resolve();
+    }
+  });
+}
+
+for (const overview of [true, false]) {
+  test('D03 profile request cannot reopen after switching to ' + (overview ? 'overview' : 'journals'), async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    const opts = { holdProfile: promise };
+    const d = fixture(1, 1);
+    Object.assign(d.subscriptions.scholar[0], {
+      label: 'Alex Lee', subscriptionId: 'openalex:A123', openAlexIds: ['A123'],
+    });
+    try {
+      const p = await open(d, opts);
+      await p.getByRole('button', { name: '查看 Alex Lee 的全部发表' }).click();
+      await until(() => opts.profileStatus);
+      assert.equal(opts.profileStatus, 200);
+      if (overview) await p.getByRole('button', { name: '返回学者动态', exact: true }).click();
+      else await journals(p);
+      const heading = p.getByRole('heading', { name: overview ? '学者动态' : '期刊更新', exact: true });
+      await heading.waitFor();
+      resolve();
+      await until(() => opts.profileDone);
+      await delay(350);
+      assert.ok(await heading.isVisible());
+      assert.equal(await p.locator('.scholar-profile, [aria-label="正在载入学者档案"]').count(), 0);
+      if (overview) assert.equal(await p.locator('.scholar-card').count(), 1);
+      assert.deepEqual((await disk()).subscriptions, d.subscriptions);
+      assert.equal(opts.writes || 0, 0);
+    } finally {
+      resolve();
+    }
+  });
+}
+
+test('D03 opening a profile cannot change follows or interrupt an ongoing update', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const opts = { hold: promise };
+  const d = fixture(1, 1);
+  Object.assign(d.subscriptions.scholar[0], {
+    label: 'Alex Lee', subscriptionId: 'openalex:A123', openAlexIds: ['A123'],
+  });
+  try {
+    const p = await open(d, opts);
+    const before = (await local()).subscriptions;
+    await refresh(p);
+    await until(() => opts.waiting);
+    await action(() => p.getByRole('button', { name: '查看 Alex Lee 的全部发表' }).click());
+    assert.deepEqual((await local()).subscriptions, before);
+    assert.equal(await p.locator('.refresh-button').first().isDisabled(), true);
+    resolve();
+    await until(async () => (await disk()).feed.coverage.length === 2);
+    assert.deepEqual((await local()).subscriptions, before);
+  } finally {
+    resolve();
+  }
+});
+
+test('D01 filter a long saved keyword group by root after reread', async () => {
+  const d = fixture(1, 0, 1);
+  const group = d.subscriptions.keyword[0];
+  group.variants.push(...seq(28, i => 'additionalword' + i));
+  const a = article(1);
+  a.matches.push({ kind: 'keyword', label: group.variants.join(' / '), terms: group.variants, subscriptionId: group.root });
+  d.feed.items = [a];
+  const p = await open(d);
+  await p.locator('.subscription-name').filter({ hasText: group.root }).press('Enter');
+  await p.locator('h1').filter({ hasText: group.root }).waitFor();
+  assert.deepEqual(await p.locator('.article-card h2').allInnerTexts(), ['Fieldwork 1']);
+});
+
 function journalData() {
   const d = fixture(1, 1);
   d.feed.items = [article(1), article(2)].map(a => ({ ...a, matches: [{ kind: 'journal', label: 'Journal 1', subscriptionId: '1000-0001' }] }));

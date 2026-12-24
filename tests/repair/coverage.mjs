@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  api, request, feed, finish, fixture, iso, reconcile, seq, utils,
+  api, request, local, feed, finish, fixture, iso, reconcile, seq, utils,
 } from "../../docs/audits/r1-2026-12-19/repro/audit-base.mjs";
 
 after(finish);
@@ -250,4 +250,65 @@ test("R01 actual reminder queries and ledger retain every result beyond 120", as
     assert.equal(state.baselines["scholar:" + item.subscriptionId].itemKeys.length, 10);
   }
   assert.deepEqual(reconcile(state, subscriptions, result, iso), []);
+});
+
+for (const failLast of [false, true]) {
+  test("D01 one scholar with 34 IDs, partial failure=" + failLast, async (t) => {
+    const { subscriptions } = fixture(1);
+    const person = subscriptions.scholar[0];
+    person.openAlexIds = seq(31, i => "A" + i);
+    person.semanticScholarIds = ["901", "902", "903"];
+    const trace = observe(t, url => failLast && authorId(url) === "A31" ? limited() : withWorks(url));
+    const result = await feed(subscriptions);
+    assert.equal(result.http, 200);
+    sameIds([...new Set(trace.calls.map(authorId).filter(Boolean))], person.openAlexIds);
+    sameIds(trace.calls.filter(url => url.hostname === semantic).map(url => url.pathname.split("/").at(-2)),
+      person.semanticScholarIds);
+    assert.ok(trace.peak <= 8);
+    assert.deepEqual(result.scholars[0].openAlexIds, person.openAlexIds);
+    assert.deepEqual(result.scholars[0].semanticScholarIds, person.semanticScholarIds);
+    assert.equal(result.items.length, failLast ? 30 : 31);
+    assert.equal(result.coverage.length, 1);
+    assert.equal(result.coverage[0].status, failLast ? "partial" : "success");
+  });
+}
+
+test("D01 a saved keyword keeps a matching variant past ten", async (t) => {
+  const { subscriptions } = fixture(1, 0, 1);
+  const group = subscriptions.keyword[0];
+  group.variants = [...seq(14, i => "family" + i), "fieldword31"];
+  const data = await local({ patch: { subscriptions } }, "PATCH");
+  const stored = (await local()).subscriptions;
+  assert.ok(data.subscriptions.keyword[0].variants.includes("fieldword31"));
+  assert.ok(stored.keyword[0].variants.includes("fieldword31"));
+  observe(t, url => withWorks(url));
+  const result = await feed(stored);
+  assert.ok(result.items[0].matches.some(item => item.kind === "keyword" && item.subscriptionId === group.root));
+  await local({ patch: { feed: result } }, "PATCH");
+  const storedMatch = (await local()).feed.items[0].matches.find(item => item.kind === "keyword");
+  assert.ok(storedMatch.terms.includes("fieldword31"));
+});
+
+test("D01 concurrent page checks share the process concurrency limit", async (t) => {
+  const trace = observe(t, async () => { await delay(90); return empty(); });
+  const requests = [1, 2, 3].map(i => {
+    const { subscriptions } = fixture(0, 6);
+    subscriptions.journal.forEach(j => { j.issn = i + j.issn.slice(1); });
+    return feed(subscriptions);
+  });
+  const results = await Promise.all(requests);
+  assert.ok(results.every(r => r.coverage.length === 6 && r.coverage.every(row => row.status === "success")));
+  assert.ok(trace.peak <= 8, "combined concurrent lookups: " + trace.peak);
+});
+
+test("R01 long Retry-After leaves later queries unchecked and keeps their identities", async (t) => {
+  const { subscriptions } = fixture(40);
+  const trace = observe(t, () => Response.json({}, { status: 429, headers: { "Retry-After": "120" } }));
+  const result = await feed(subscriptions);
+  assert.equal(result.http, 503);
+  assert.equal(result.scholars.length, 40);
+  assert.ok(trace.calls.length > 0 && trace.calls.length <= 4);
+  assert.equal(result.coverage.length, trace.calls.length);
+  assert.ok(result.coverage.every(entry => entry.status === "failed"));
+  assert.match(result.warnings.join(" "), /未检查/);
 });

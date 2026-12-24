@@ -304,7 +304,7 @@ function cleanKeywordGroup(value, followedAt = new Date().toISOString()) {
     root,
     variants: [
       ...new Set([root, ...variants, ...generatedKeywordVariants(root)]),
-    ].slice(0, 10),
+    ],
     followedAt: cleanTimestamp(candidate.followedAt, followedAt),
   };
 }
@@ -516,7 +516,6 @@ function cleanMatches(value) {
           }
           const terms = Array.isArray(item?.terms)
             ? item.terms
-                .slice(0, 12)
                 .map((term) => clean(term, 80))
                 .filter(Boolean)
             : undefined;
@@ -594,15 +593,13 @@ function cleanFeed(value) {
       ? value.warnings.slice(0, 20).map((item) => clean(item, 500)).filter(Boolean)
       : [],
     coverage: Array.isArray(value.coverage)
-      ? value.coverage.map((item) => ({
+      ? value.coverage.filter((item) => ["success", "partial", "failed"].includes(item?.status)).map((item) => ({
           subscriptionId: clean(item?.subscriptionId, 300),
           kind: ["journal", "scholar"].includes(item?.kind)
             ? item.kind
             : "scholar",
           label: clean(item?.label, 300),
-          status: ["success", "partial", "failed"].includes(item?.status)
-            ? item.status
-            : "success",
+          status: item.status,
           providers: Array.isArray(item?.providers)
             ? item.providers
                 .map((provider) => ({
@@ -2023,7 +2020,7 @@ function handleRuntimeStatus(url, method, autoClose) {
 
 export async function fetchFeedForReminder(subscriptions) {
   await refreshRuntimeSettings();
-  const request = new Request("http://anthropology-canteen.localhost/api/feed", {
+  const request = new Request("http://anthropology-canteen.localhost/api/feed?refresh=1&reminder=1", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ subscriptions }),

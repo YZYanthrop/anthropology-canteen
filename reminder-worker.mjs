@@ -40,34 +40,60 @@ function legacyScopeKey(kind, label) {
   return `${kind}:${String(label || "").trim().toLowerCase()}`;
 }
 
-function subscriptionScopeKey(kind, item) {
-  if (kind === "scholar") {
-    return `scholar:${String(item.subscriptionId || "").trim() || String(item.label || "").trim().toLowerCase()}`;
-  }
+function scopeId(kind, value) {
+  const id = String(value || "").trim();
+  if (kind === "scholar") return id;
   if (kind === "journal") {
-    return `journal:${String(item.issn || "").trim().toLowerCase() || String(item.label || "").trim().toLowerCase()}`;
+    return id.toLowerCase().replace(/^issn\s*:?\s*/, "").replace(/^(\d{4})[\s-]?(\d{3}[\dx])$/, "$1-$2");
   }
-  return `keyword:${String(item.root || "").trim().toLowerCase()}`;
+  return id.toLowerCase();
 }
 
 function subscriptionScopes(subscriptions) {
-  return [
-    ...(subscriptions?.scholar || []).map((item) => ({
-      key: subscriptionScopeKey("scholar", item),
-      legacyKey: legacyScopeKey("scholar", item.label),
-      followedAt: item.followedAt,
-    })),
-    ...(subscriptions?.journal || []).map((item) => ({
-      key: subscriptionScopeKey("journal", item),
-      legacyKey: legacyScopeKey("journal", item.label),
-      followedAt: item.followedAt,
-    })),
-    ...(subscriptions?.keyword || []).map((item) => ({
-      key: subscriptionScopeKey("keyword", item),
-      legacyKey: legacyScopeKey("keyword", item.root),
-      followedAt: item.followedAt,
-    })),
-  ];
+  return ["scholar", "journal", "keyword"].flatMap((kind) =>
+    (subscriptions?.[kind] || []).map((item) => {
+      const raw = kind === "scholar" ? item.subscriptionId : kind === "journal" ? item.issn : item.root;
+      const id = scopeId(kind, raw);
+      return {
+        kind, id, key: kind + ":" + id, followedAt: item.followedAt,
+        legacyKey: legacyScopeKey(kind, item.label || item.root),
+        storedKey: kind === "journal" ? legacyScopeKey(kind, raw) : kind + ":" + id,
+      };
+    }),
+  );
+}
+
+// Older callers may omit provider detail. When present it must confirm the full lookup.
+function checkedScopes(subscriptions, requested, feed) {
+  const scopes = subscriptionScopes(subscriptions);
+  const queried = new Map(subscriptionScopes(requested).map((scope) => [scope.key, scope]));
+  const reported = new Map();
+  if (feed.source === "live" && !feed.historyScholar && Array.isArray(feed.items) && Array.isArray(feed.coverage)) {
+    for (const row of feed.coverage) {
+      if (!row || !["journal", "scholar"].includes(row.kind)) continue;
+      const key = row.kind + ":" + scopeId(row.kind, row.subscriptionId);
+      const providersOK = row.providers === undefined || (
+        Array.isArray(row.providers) && row.providers.length > 0 &&
+        row.providers.every((provider) => provider?.status === "success")
+      );
+      // A duplicate row cannot account for a missing scope or undo a failure.
+      reported.set(key, !reported.has(key) && row.status === "success" && providersOK);
+    }
+  }
+  const eligible = (scope) => scope.id && queried.has(scope.key) &&
+    queried.get(scope.key).followedAt === scope.followedAt;
+  const sources = scopes.filter((scope) => scope.kind !== "keyword");
+  const checked = new Set(sources
+    .filter((scope) => eligible(scope) && reported.get(scope.key))
+    .map((scope) => scope.key));
+  // Keywords are annotations on the source results, never an independent
+  // reason to establish a baseline from an unchecked collection.
+  if (sources.length && sources.every((scope) => checked.has(scope.key))) {
+    for (const scope of scopes) {
+      if (scope.kind === "keyword" && eligible(scope)) checked.add(scope.key);
+    }
+  }
+  return { scopes, checked, complete: scopes.every((scope) => checked.has(scope.key)) };
 }
 
 function articleScopes(article) {
@@ -77,7 +103,7 @@ function articleScopes(article) {
       const label = match.kind === "keyword"
         ? String(match.label || "").split(" /")[0]
         : match.label;
-      if (match.subscriptionId) return `${match.kind}:${match.subscriptionId}`;
+      if (match.subscriptionId) return match.kind + ":" + scopeId(match.kind, match.subscriptionId);
       return legacyScopeKey(match.kind, label);
     });
 }
@@ -112,37 +138,42 @@ function digestId(itemKeys) {
 }
 
 export function reconcileReminderState(state, subscriptions, feed, startedAt) {
-  const scopes = subscriptionScopes(subscriptions);
-  const scopeMap = new Map(scopes.map((scope) => [scope.key, scope]));
-  const failedScopes = new Set(
-    (feed.coverage || [])
-      .filter((entry) => entry.status === "failed")
-      .map((entry) => `${entry.kind}:${entry.subscriptionId}`),
-  );
-  const baselineItems = Array.isArray(feed.items)
-    ? feed.items.map(sanitizeArticle)
-    : [];
-  const items = feed.source === "fallback" ? [] : baselineItems;
+  return reconcileCheckedState(state, feed, startedAt, checkedScopes(subscriptions, subscriptions, feed));
+}
 
+function reconcileCheckedState(state, feed, startedAt, { scopes, checked }) {
+  const items = checked.size ? feed.items.map(sanitizeArticle) : [];
+  const legacyCounts = new Map();
+  const keysByScope = new Map();
   for (const scope of scopes) {
-    if (failedScopes.has(scope.key)) continue;
-    if (!state.baselines[scope.key] && state.baselines[scope.legacyKey]) {
-      state.baselines[scope.key] = state.baselines[scope.legacyKey];
-      delete state.baselines[scope.legacyKey];
+    legacyCounts.set(scope.legacyKey, (legacyCounts.get(scope.legacyKey) || 0) + 1);
+  }
+  for (const item of items) {
+    const key = articleKey(item);
+    for (const scope of articleScopes(item)) {
+      if (!checked.has(scope)) continue;
+      if (!keysByScope.has(scope)) keysByScope.set(scope, new Set());
+      keysByScope.get(scope).add(key);
     }
+  }
+  for (const scope of scopes) {
+    if (!checked.has(scope.key)) continue;
     if (!state.baselines[scope.key]) {
+      // Baselines written with an older ISSN spelling or an unambiguous
+      // historical label can still be reused. Never borrow a namesake's data.
+      const oldKey = state.baselines[scope.storedKey] ? scope.storedKey :
+        legacyCounts.get(scope.legacyKey) === 1 ? scope.legacyKey : null;
+      if (oldKey && oldKey !== scope.key && state.baselines[oldKey]) {
+        state.baselines[scope.key] = state.baselines[oldKey];
+        delete state.baselines[oldKey];
+      }
+    }
+    if (!state.baselines[scope.key]?.ready) {
       state.baselines[scope.key] = {
         followedAt: scope.followedAt || startedAt,
-        itemKeys: [],
-        ready: false,
+        itemKeys: [...(keysByScope.get(scope.key) || [])],
+        ready: true,
       };
-    }
-    if (!state.baselines[scope.key].ready) {
-      const baselineKeys = baselineItems
-        .filter((item) => articleScopes(item).includes(scope.key))
-        .map(articleKey);
-      state.baselines[scope.key].itemKeys = [...new Set(baselineKeys)];
-      state.baselines[scope.key].ready = true;
     }
   }
 
@@ -151,7 +182,7 @@ export function reconcileReminderState(state, subscriptions, feed, startedAt) {
     const key = articleKey(article);
     if (!key || knownKeys.has(key)) continue;
     const matchedScopes = articleScopes(article).filter(
-      (scope) => scopeMap.has(scope) && !failedScopes.has(scope),
+      (scope) => checked.has(scope) && !scope.startsWith("keyword:"),
     );
     if (!matchedScopes.length) continue;
     const isBaseline = matchedScopes.some((scope) =>
@@ -199,21 +230,17 @@ async function processReminder({ force = false, test = false } = {}) {
     state.lastAttemptAt = startedAt;
     const data = await readLocalDataFile();
     const feed = await fetchFeedForReminder(data.subscriptions);
-    // Re-read immediately before writing so a browser save that happened
-    // while providers were loading is preserved; the worker only replaces
-    // the feed field.
-    const mergedData = await patchLocalDataFile({ feed });
-    const pending = reconcileReminderState(
-      state,
-      mergedData.subscriptions,
-      feed,
-      startedAt,
-    );
+    // Keep the UI-sized cache independent of the full collection used for
+    // reminder baselines. The lock-protected patch returns the latest follows.
+    const mergedData = await patchLocalDataFile({ feed: { ...feed, items: feed.items.slice(0, 120) } });
+    const coverage = checkedScopes(mergedData.subscriptions, data.subscriptions, feed);
+    const pending = reconcileCheckedState(state, feed, startedAt, coverage);
 
     const warnings = Array.isArray(feed.warnings) ? feed.warnings.slice(0, 8) : [];
-    const hasFailedCoverage = (feed.coverage || []).some(
-      (entry) => entry.status === "failed",
-    );
+    const hasFailedCoverage = !coverage.complete;
+    if (hasFailedCoverage && !warnings.length) {
+      warnings.push("部分关注项尚未完成检查，将在下次检查时重试。");
+    }
     if (!pending.length) {
       state.lastCheckAt = startedAt;
       if (!hasFailedCoverage) state.lastSuccessfulCheckAt = startedAt;

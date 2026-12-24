@@ -1,4 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import { journalId } from "../../lib/journal";
+import {
+  createFeedReader, DeferredProvider, type FeedProvider, type FeedReader,
+} from "../../lib/feed-requests";
 import {
   searchScholars,
   type ScholarCandidate,
@@ -127,7 +131,6 @@ type ArticleAuthor = {
   orcid?: string;
 };
 
-type FeedProvider = "openalex" | "semanticScholar" | "crossref";
 type ProviderCoverage = {
   provider: FeedProvider;
   status: "success" | "failed";
@@ -135,6 +138,7 @@ type ProviderCoverage = {
 type SubscriptionFetchResult = {
   items: Article[];
   providers: ProviderCoverage[];
+  status: "success" | "partial" | "failed" | "unchecked";
 };
 
 type SemanticScholarPaper = {
@@ -164,11 +168,7 @@ const DEFAULT_SUBSCRIPTIONS: Subscriptions = {
 };
 
 const CURATED_PROFILE_WORKS: Record<string, Omit<Article, "matches">[]> = {};
-const REMOTE_CACHE_TTL = 15 * 60 * 1000;
-const remoteCache = new Map<
-  string,
-  { expiresAt: number; value?: unknown; pending?: Promise<unknown> }
->();
+const userAgent = "AnthropologyCanteen/1.3.4";
 
 function curatedWorks(scholar: Scholar) {
   return (CURATED_PROFILE_WORKS[scholar.label] || []).map((item) => ({
@@ -240,7 +240,7 @@ function validateKeywordGroup(value: unknown): KeywordGroup | null {
     root,
     variants: [
       ...new Set([root, ...variants, ...generatedKeywordVariants(root)]),
-    ].slice(0, 10),
+    ],
   };
 }
 
@@ -265,7 +265,7 @@ function orcidId(value: unknown) {
 }
 
 function scholarSubscriptionId(value: Partial<Scholar>, label: string) {
-  const stored = clean(value.subscriptionId, 220);
+  const stored = clean(value.subscriptionId, 300);
   if (stored) return stored;
   const openAlex = Array.isArray(value.openAlexIds)
     ? value.openAlexIds.map(openAlexId).find(Boolean)
@@ -305,21 +305,20 @@ function validateSubscriptions(input: unknown): Subscriptions {
   const value = input as Partial<Subscriptions>;
   const journal = Array.isArray(value.journal)
     ? value.journal
-        .slice(0, 20)
         .map((item) => ({
-          label: clean(item?.label),
-          issn: clean(item?.issn, 30),
+          label: clean(item?.label, 180),
+          issn: journalId(clean(item?.issn, 40)),
           followedAt: cleanTimestamp(item?.followedAt),
         }))
-        .filter((item) => item.label && item.issn)
+        .filter((item) => item.label && /^\d{4}-\d{3}[\dx]$/.test(item.issn))
     : [];
   const scholar = Array.isArray(value.scholar)
     ? value.scholar
-        .slice(0, 30)
-        .map((item) => {
-          if (typeof item === "string") return legacyScholar(clean(item));
+        .map((item): Scholar | null => {
+          if (typeof item === "string") return clean(item) ? legacyScholar(clean(item, 180)) : null;
+          if (!item || typeof item !== "object") return null;
           const value = item as Partial<Scholar>;
-          const label = clean(value.label);
+          const label = clean(value.label, 180);
           if (!label) return null;
           const ids = Array.isArray(value.openAlexIds)
             ? value.openAlexIds.map(openAlexId).filter(Boolean)
@@ -332,12 +331,11 @@ function validateSubscriptions(input: unknown): Subscriptions {
           const orcid = orcidId(value.orcid) || undefined;
           const institutions = Array.isArray(value.institutions)
             ? value.institutions
-                .slice(0, 12)
                 .map((item) => clean(item, 240))
                 .filter(Boolean)
             : [];
           const institution =
-            clean(value.institution) ||
+            clean(value.institution, 240) ||
             institutions[0] ||
             "单位待确认";
           return {
@@ -345,7 +343,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
             label,
             aliases: Array.isArray(value.aliases)
               ? value.aliases
-                  .slice(0, 16)
                   .map((item) => clean(item, 180))
                   .filter(Boolean)
               : [],
@@ -355,7 +352,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
               value.quarantinedOpenAlexIds,
             )
               ? value.quarantinedOpenAlexIds
-                  .slice(0, 40)
                   .map(openAlexId)
                   .filter(Boolean)
               : [],
@@ -363,7 +359,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
               value.quarantinedSemanticScholarIds,
             )
               ? value.quarantinedSemanticScholarIds
-                  .slice(0, 40)
                   .map(semanticScholarId)
                   .filter(Boolean)
               : [],
@@ -372,11 +367,10 @@ function validateSubscriptions(input: unknown): Subscriptions {
             institutions: [
               ...new Set([institution, ...institutions].filter(Boolean)),
             ],
-            profileUrl: clean(value.profileUrl, 300) || undefined,
+            profileUrl: clean(value.profileUrl, 500) || undefined,
             profileUrls: Array.isArray(value.profileUrls)
               ? value.profileUrls
-                  .slice(0, 12)
-                  .map((item) => clean(item, 600))
+                  .map((item) => clean(item, 800))
                   .filter(Boolean)
               : undefined,
             institutionalProfileUrl:
@@ -392,7 +386,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
               value.institutionalEvidence,
             )
               ? value.institutionalEvidence
-                  .slice(0, 12)
                   .map((item) => clean(item, 200))
                   .filter(Boolean)
               : [],
@@ -401,13 +394,11 @@ function validateSubscriptions(input: unknown): Subscriptions {
               typeof value.worksCount === "number" ? value.worksCount : undefined,
             researchAreas: Array.isArray(value.researchAreas)
               ? value.researchAreas
-                  .slice(0, 8)
                   .map((area) => clean(area, 160))
                   .filter(Boolean)
               : undefined,
             verifiedWorkDois: Array.isArray(value.verifiedWorkDois)
               ? value.verifiedWorkDois
-                  .slice(0, 120)
                   .map((item) =>
                     clean(item, 300)
                       .replace(/^https?:\/\/doi\.org\//i, "")
@@ -417,7 +408,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
               : undefined,
             sources: Array.isArray(value.sources)
               ? value.sources
-                  .slice(0, 8)
                   .map((item) => clean(item, 80))
                   .filter(Boolean)
               : undefined,
@@ -447,7 +437,6 @@ function validateSubscriptions(input: unknown): Subscriptions {
                     : "unconfirmed",
             mergeEvidence: Array.isArray(value.mergeEvidence)
               ? value.mergeEvidence
-                  .slice(0, 20)
                   .map((item) => clean(item, 160))
                   .filter(Boolean)
               : [],
@@ -455,15 +444,16 @@ function validateSubscriptions(input: unknown): Subscriptions {
         })
         .filter((item): item is Scholar => Boolean(item))
     : [];
+  const roots = new Set<string>();
   const keyword = Array.isArray(value.keyword)
     ? value.keyword
-        .slice(0, 30)
         .map(validateKeywordGroup)
         .filter((item): item is KeywordGroup => Boolean(item))
-        .filter(
-          (item, index, all) =>
-            all.findIndex((candidate) => candidate.root === item.root) === index,
-        )
+        .filter((item) => {
+          if (roots.has(item.root)) return false;
+          roots.add(item.root);
+          return true;
+        })
     : [];
   return { journal, scholar, keyword };
 }
@@ -594,49 +584,9 @@ function toArticle(work: OpenAlexWork, match: Match): Article | null {
   };
 }
 
-async function openAlex<T>(url: URL): Promise<T> {
-  const apiKey =
-    typeof process !== "undefined"
-      ? clean(process.env.OPENALEX_API_KEY, 240)
-      : "";
-  if (apiKey) url.searchParams.set("api_key", apiKey);
-  const key = url.toString();
-  const cached = remoteCache.get(key);
-  if (cached?.value && cached.expiresAt > Date.now()) {
-    return cached.value as T;
-  }
-  if (cached?.pending) return cached.pending as Promise<T>;
-  const pending = (async () => {
-    const response = await fetch(url, {
-      headers: {
-        accept: "application/json",
-        "user-agent": "AnthropologyCanteen/1.3.4",
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error(`OpenAlex ${response.status}`);
-    const value = (await response.json()) as T;
-    remoteCache.set(key, {
-      expiresAt: Date.now() + REMOTE_CACHE_TTL,
-      value,
-    });
-    return value;
-  })();
-  remoteCache.set(key, {
-    expiresAt: Date.now() + REMOTE_CACHE_TTL,
-    pending,
-  });
-  try {
-    return await pending;
-  } catch (error) {
-    remoteCache.delete(key);
-    throw error;
-  }
-}
-
-async function fetchWorks(url: URL, match: Match) {
-  const data = await openAlex<{ results?: OpenAlexWork[] }>(url);
-  return (data.results || [])
+async function fetchWorks(read: FeedReader, url: URL, match: Match) {
+  const works = await read<OpenAlexWork>("openalex", url);
+  return works
     .map((work) => {
       try {
         return toArticle(work, match);
@@ -694,6 +644,7 @@ function semanticScholarArticle(
 }
 
 async function fetchSemanticScholarWorks(
+  read: FeedReader,
   scholar: Scholar,
   semanticId: string,
   limit: number,
@@ -706,29 +657,13 @@ async function fetchSemanticScholarWorks(
     "fields",
     "title,abstract,year,publicationDate,venue,url,publicationTypes,externalIds,fieldsOfStudy,authors.authorId,authors.name",
   );
-  const semanticScholarApiKey =
-    typeof process !== "undefined"
-      ? clean(process.env.SEMANTIC_SCHOLAR_API_KEY, 240)
-      : "";
-  const headers: Record<string, string> = {
-    accept: "application/json",
-    "user-agent": "AnthropologyCanteen/1.3.4",
-  };
-  if (semanticScholarApiKey) headers["x-api-key"] = semanticScholarApiKey;
-  const response = await fetch(url, {
-    headers,
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`Semantic Scholar ${response.status}`);
-  const data = (await response.json()) as {
-    data?: SemanticScholarPaper[];
-  };
+  const papers = await read<SemanticScholarPaper>("semanticScholar", url);
   const match: Match = {
     kind: "scholar",
     label: scholar.label,
     subscriptionId: scholar.subscriptionId,
   };
-  return (data.data || [])
+  return papers
     .map((paper) => semanticScholarArticle(paper, match))
     .filter((item): item is Article => Boolean(item));
 }
@@ -775,6 +710,7 @@ function crossrefArticle(work: CrossrefWork, match: Match): Article | null {
 }
 
 async function fetchCrossrefJournalWorks(
+  read: FeedReader,
   journal: Journal,
   fromDate: string,
   match: Match,
@@ -786,18 +722,8 @@ async function fetchCrossrefJournalWorks(
   url.searchParams.set("rows", "20");
   url.searchParams.set("sort", "published");
   url.searchParams.set("order", "desc");
-  const response = await fetch(url, {
-    headers: {
-      accept: "application/json",
-      "user-agent": "AnthropologyCanteen/1.3.4",
-    },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`Crossref ${response.status}`);
-  const data = (await response.json()) as {
-    message?: { items?: CrossrefWork[] };
-  };
-  return (data.message?.items || [])
+  const works = await read<CrossrefWork>("crossref", url);
+  return works
     .map((work) => {
       try {
         return crossrefArticle(work, match);
@@ -866,47 +792,16 @@ function crossrefWorkMatchesScholar(
 }
 
 async function fetchCrossrefScholarWorks(
+  read: FeedReader,
   scholar: Scholar,
   limit: number,
 ) {
-  const queries = [
-    scholar.label,
-    ...(scholar.aliases || []),
-  ]
-    .map((item) => normalizeText(item))
-    .filter((item, index, all) => item && all.indexOf(item) === index)
-    .slice(0, 1);
-  const settled = await Promise.allSettled(
-    queries.map(async (query) => {
-      const url = new URL("https://api.crossref.org/works");
-      url.searchParams.set("query.author", query);
-      url.searchParams.set("rows", String(Math.min(Math.max(limit, 30), 100)));
-      url.searchParams.set("sort", "published");
-      url.searchParams.set("order", "desc");
-      const response = await fetch(url, {
-        headers: {
-          accept: "application/json",
-          "user-agent": "AnthropologyCanteen/1.3.4",
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) throw new Error(`Crossref ${response.status}`);
-      const data = (await response.json()) as {
-        message?: { items?: CrossrefWork[] };
-      };
-      return data.message?.items || [];
-    }),
-  );
-  const works = settled.flatMap((result) =>
-    result.status === "fulfilled" ? result.value : [],
-  );
-  if (
-    !works.length &&
-    settled.length &&
-    settled.every((result) => result.status === "rejected")
-  ) {
-    throw new Error("Crossref unavailable");
-  }
+  const url = new URL("https://api.crossref.org/works");
+  url.searchParams.set("query.author", normalizeText(scholar.label));
+  url.searchParams.set("rows", String(Math.min(Math.max(limit, 30), 100)));
+  url.searchParams.set("sort", "published");
+  url.searchParams.set("order", "desc");
+  const works = await read<CrossrefWork>("crossref", url);
   const match: Match = {
     kind: "scholar",
     label: scholar.label,
@@ -918,112 +813,94 @@ async function fetchCrossrefScholarWorks(
     .filter((article): article is Article => Boolean(article));
 }
 
-async function attemptProvider(
-  provider: FeedProvider,
-  run: () => Promise<Article[]>,
-) {
-  try {
-    return {
-      items: await run(),
-      coverage: { provider, status: "success" as const },
-    };
-  } catch {
-    return {
-      items: [],
-      coverage: { provider, status: "failed" as const },
-    };
+type ProviderTask = { provider: FeedProvider; run: () => Promise<Article[]> };
+
+async function runProviders(tasks: ProviderTask[]): Promise<SubscriptionFetchResult> {
+  // Multiple IDs can target one provider. Keep every successful batch, but
+  // a single failed batch prevents a complete result for that subscription.
+  const settled = await runTasks(tasks.map((task) => task.run), 2);
+  const providers = new Map<FeedProvider, ProviderCoverage["status"]>();
+  const items: Article[] = [];
+  let successful = 0;
+  const incomplete = new Set<FeedProvider>();
+  for (const [index, result] of settled.entries()) {
+    const provider = tasks[index].provider;
+    if (result.status === "fulfilled") {
+      successful++;
+      if (!providers.has(provider)) providers.set(provider, "success");
+      for (const article of result.value) items.push(article);
+    } else {
+      incomplete.add(provider);
+      if (!(result.reason instanceof DeferredProvider)) providers.set(provider, "failed");
+    }
   }
+  return {
+    items,
+    providers: [...providers].map(([provider, status]) => ({
+      provider, status: incomplete.has(provider) ? "failed" : status,
+    })),
+    status: !providers.size ? "unchecked"
+      : !successful ? "failed"
+      : successful < tasks.length ? "partial" : "success",
+  };
 }
 
-async function fetchJournalWorks(
+function fetchJournalWorks(
+  read: FeedReader,
   journal: Journal,
   fromDate: string,
-): Promise<SubscriptionFetchResult> {
+) {
   const match: Match = {
     kind: "journal",
     label: journal.label,
-    subscriptionId: journal.issn.toLowerCase(),
+    subscriptionId: journal.issn,
   };
-  const attempts = await Promise.all([
-    attemptProvider("openalex", () =>
-      fetchWorks(
-        worksUrl(
-          [
-            `primary_location.source.issn:${journal.issn}`,
-            `from_publication_date:${fromDate}`,
-          ],
-          20,
-        ),
-        match,
-      ),
-    ),
-    attemptProvider("crossref", () =>
-      fetchCrossrefJournalWorks(journal, fromDate, match),
-    ),
+  return runProviders([
+    {
+      provider: "openalex",
+      run: () => fetchWorks(read, worksUrl([
+        `primary_location.source.issn:${journal.issn}`,
+        `from_publication_date:${fromDate}`,
+      ], 20), match),
+    },
+    { provider: "crossref", run: () => fetchCrossrefJournalWorks(read, journal, fromDate, match) },
   ]);
-  return {
-    items: attempts.flatMap((attempt) => attempt.items),
-    providers: attempts.map((attempt) => attempt.coverage),
-  };
 }
 
-async function fetchScholarWorks(
+function fetchScholarWorks(
+  read: FeedReader,
   scholar: Scholar,
   limit: number,
-): Promise<SubscriptionFetchResult> {
+) {
   const match: Match = {
     kind: "scholar",
     label: scholar.label,
     subscriptionId: scholar.subscriptionId,
   };
-  const openAlexIds = [...new Set(scholar.openAlexIds)].slice(0, 30);
-  const attempts: Array<Promise<{
-    items: Article[];
-    coverage: ProviderCoverage;
-  }>> = [];
-  if (openAlexIds.length) {
-    attempts.push(
-      attemptProvider("openalex", () =>
-        fetchWorks(
-          worksUrl(
-            [`authorships.author.id:${openAlexIds.join("|")}`],
-            Math.min(limit, 100),
-          ),
-          match,
-        ),
-      ),
-    );
+  const tasks: ProviderTask[] = [];
+  const isolatedAlex = new Set(scholar.quarantinedOpenAlexIds);
+  const isolatedSemantic = new Set(scholar.quarantinedSemanticScholarIds);
+  // One ID per lookup prevents a prolific record from displacing all results
+  // for another identity in a provider's fixed-size first page.
+  for (const id of new Set(scholar.openAlexIds)) {
+    if (!isolatedAlex.has(id)) tasks.push({
+      provider: "openalex",
+      run: () => fetchWorks(read, worksUrl([`authorships.author.id:${id}`], limit), match),
+    });
   }
-  const semanticId = (scholar.semanticScholarIds || [])[0];
-  if (semanticId) {
-    attempts.push(
-      attemptProvider("semanticScholar", () =>
-        fetchSemanticScholarWorks(scholar, semanticId, limit),
-      ),
-    );
+  for (const id of new Set(scholar.semanticScholarIds)) {
+    if (!isolatedSemantic.has(id)) tasks.push({
+      provider: "semanticScholar",
+      run: () => fetchSemanticScholarWorks(read, scholar, id, limit),
+    });
   }
-  if (!openAlexIds.length && !semanticId) {
-    attempts.push(
-      attemptProvider("crossref", () =>
-        fetchCrossrefScholarWorks(scholar, limit),
-      ),
-    );
+  if (!tasks.length) {
+    tasks.push({
+      provider: "crossref",
+      run: () => fetchCrossrefScholarWorks(read, scholar, limit),
+    });
   }
-  const completed = await Promise.all(attempts);
-  const items = completed
-    .flatMap((attempt) => attempt.items)
-    .filter(
-      (article, index, all) =>
-        all.findIndex(
-          (item) =>
-            item.id === article.id ||
-            Boolean(item.doi && article.doi && item.doi === article.doi),
-        ) === index,
-    );
-  return {
-    items,
-    providers: completed.map((attempt) => attempt.coverage),
-  };
+  return runProviders(tasks);
 }
 
 async function runTasks<T>(
@@ -1580,177 +1457,128 @@ function mergeArticles(
     .slice(0, limit);
 }
 
+type FeedTask = {
+  kind: "journal" | "scholar";
+  subscriptionId: string;
+  label: string;
+  run: () => Promise<SubscriptionFetchResult>;
+};
+
+function historyTarget(scholars: Scholar[], key: string) {
+  const exact = scholars.filter((item) => item.subscriptionId === key);
+  // Legacy clients can send a name. Only accept it when it identifies one row.
+  const matches = exact.length ? exact
+    : scholars.filter((item) => item.label.toLowerCase() === key.toLowerCase());
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 async function buildFeed(
   subscriptions: Subscriptions,
-  historyScholar?: string,
+  options: { historyScholar?: string; refresh?: boolean; reminder?: boolean; invalid?: number } = {},
 ) {
-  const tasks: Array<{
-    kind: "journal" | "scholar";
-    subscriptionId: string;
-    label: string;
-    run: () => Promise<SubscriptionFetchResult>;
-  }> = [];
-  const resolvedScholars = subscriptions.scholar;
-
-  if (historyScholar) {
-    const scholar = resolvedScholars.find(
-      (item) =>
-        item.subscriptionId === historyScholar ||
-        item.label.toLowerCase() === historyScholar.toLowerCase(),
-    );
-    if (scholar) {
-      tasks.push({
-        kind: "scholar",
-        subscriptionId: scholar.subscriptionId,
-        label: scholar.label,
-        run: () => fetchScholarWorks(scholar, 100),
-      });
-    }
-  } else {
+  const { historyScholar, refresh, reminder, invalid = 0 } = options;
+  const read = createFeedReader(Boolean(refresh || reminder), userAgent);
+  const tasks: FeedTask[] = [];
+  const target = historyScholar ? historyTarget(subscriptions.scholar, historyScholar) : undefined;
+  if (historyScholar && !target) {
+    return NextResponse.json({
+      message: "未找到唯一的学者记录，请从关注列表重新选择。",
+      warnings: ["未检查学者历史记录。"], coverage: [],
+    }, { status: 400 });
+  }
+  if (!target) {
     const since = new Date();
     since.setUTCMonth(since.getUTCMonth() - 30);
     const fromDate = since.toISOString().slice(0, 10);
-
     for (const journal of subscriptions.journal) {
       tasks.push({
         kind: "journal",
-        subscriptionId: journal.issn.toLowerCase(),
+        subscriptionId: journal.issn,
         label: journal.label,
-        run: () => fetchJournalWorks(journal, fromDate),
-      });
-    }
-    for (const scholar of resolvedScholars) {
-      tasks.push({
-        kind: "scholar",
-        subscriptionId: scholar.subscriptionId,
-        label: scholar.label,
-        run: () => fetchScholarWorks(scholar, 30),
+        run: () => fetchJournalWorks(read, journal, fromDate),
       });
     }
   }
+  const selected = target ? [target] : subscriptions.scholar;
+  for (const scholar of selected) {
+    tasks.push({
+      kind: "scholar",
+      subscriptionId: scholar.subscriptionId,
+      label: scholar.label,
+      run: () => fetchScholarWorks(read, scholar, target ? 100 : 30),
+    });
+  }
 
-  const settled = await runTasks(tasks.map((task) => task.run), 4);
-  const completed = settled
-    .filter(
-      (result): result is PromiseFulfilledResult<SubscriptionFetchResult> =>
-        result.status === "fulfilled",
-    )
-    .map((result) => result.value);
-  const groups = completed.map((result) => result.items);
-  const curatedScholars = historyScholar
-    ? resolvedScholars.filter(
-        (item) =>
-          item.subscriptionId === historyScholar ||
-          item.label.toLowerCase() === historyScholar.toLowerCase(),
-      )
-    : resolvedScholars;
-  for (const scholar of curatedScholars) {
+  const groups: Article[][] = [];
+  const coverage = [];
+  let failed = 0;
+  let partial = 0;
+  let unchecked = invalid;
+  // Batch boundaries limit queued closures and preserve request order. Failed
+  // providers and long cooldowns do not short-circuit later subscriptions.
+  const batchSize = 32;
+  for (let start = 0; start < tasks.length; start += batchSize) {
+    const batch = tasks.slice(start, start + batchSize);
+    const results = await runTasks(batch.map((task) => task.run), 4);
+    for (const [index, result] of results.entries()) {
+      if (result.status !== "fulfilled" || result.value.status === "unchecked") {
+        // The existing wire format records only attempted providers.
+        unchecked++;
+        continue;
+      }
+      const { kind, subscriptionId, label } = batch[index];
+      const { items, status, providers } = result.value;
+      groups.push(items);
+      coverage.push({ kind, subscriptionId, label, status, providers });
+      if (status === "failed") failed++;
+      if (status === "partial") partial++;
+    }
+  }
+  for (const scholar of selected) {
     const curated = curatedWorks(scholar);
     if (curated.length) groups.push(curated);
   }
-  return {
-    items: mergeArticles(
-      groups,
-      subscriptions.keyword,
-      historyScholar ? 180 : 120,
-    ),
-    failures: settled.filter((result) => {
-      if (result.status === "rejected") return true;
-      const providers = result.value.providers;
-      return providers.length > 0 && providers.every(
-        (provider) => provider.status === "failed",
-      );
-    }).length,
-    totalTasks: tasks.length,
-    coverage: tasks.map((task, index) => ({
-      kind: task.kind,
-      subscriptionId: task.subscriptionId,
-      label: task.label,
-      status:
-        settled[index]?.status !== "fulfilled"
-          ? "failed"
-          : settled[index].value.providers.every(
-                (provider) => provider.status === "success",
-              )
-            ? "success"
-            : settled[index].value.providers.some(
-                  (provider) => provider.status === "success",
-                )
-              ? "partial"
-              : "failed",
-      providers:
-        settled[index]?.status === "fulfilled"
-          ? settled[index].value.providers
-          : [],
-    })),
-    scholars: resolvedScholars,
-  };
-}
-
-function response(
-  items: Article[],
-  failures: number,
-  totalTasks: number,
-  coverage: Array<{
-    kind: "journal" | "scholar";
-    subscriptionId: string;
-    label: string;
-    status: "success" | "partial" | "failed";
-    providers: ProviderCoverage[];
-  }>,
-  scholars: Scholar[],
-  historyScholar?: string,
-) {
+  const warnings: string[] = [];
+  if (failed + partial) warnings.push(`${failed + partial} 个关注项的数据来源未完整返回。`);
+  if (unchecked) warnings.push(`${unchecked} 个关注项未检查，请核对资料或稍后重试。`);
+  const unavailable = (tasks.length > 0 || invalid > 0) && failed === coverage.length;
   return NextResponse.json(
     {
-      items,
+      items: mergeArticles(groups, subscriptions.keyword, reminder ? Infinity : target ? 180 : 120),
       updatedAt: new Date().toISOString(),
-      source: totalTasks > 0 && failures === totalTasks ? "fallback" : "live",
+      source: unavailable ? "fallback" : "live",
       historyScholar,
-      scholars,
+      scholars: subscriptions.scholar,
       coverage,
-      warnings: coverage.some((entry) => entry.status !== "success")
-        ? [
-            `${coverage.filter((entry) => entry.status !== "success").length} 个关注项的数据来源未完整返回。`,
-          ]
-        : [],
+      warnings,
     },
     {
-      status: totalTasks > 0 && failures === totalTasks ? 503 : 200,
+      status: unavailable ? 503 : 200,
       headers: { "cache-control": "no-store" },
     },
   );
 }
 
 export async function GET() {
-  const { items, failures, totalTasks, coverage, scholars } =
-    await buildFeed(DEFAULT_SUBSCRIPTIONS);
-  return response(items, failures, totalTasks, coverage, scholars);
+  return buildFeed(DEFAULT_SUBSCRIPTIONS);
 }
 
 export async function POST(request: NextRequest) {
-  if (new URL(request.url).searchParams.get("refresh") === "1") {
-    remoteCache.clear();
+  const params = new URL(request.url).searchParams;
+  const payload = await request.json().catch(() => null);
+  const input = payload?.subscriptions;
+  const keys = ["scholar", "journal", "keyword"] as const;
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      keys.some((key) => key in input && !Array.isArray(input[key]))) {
+    return NextResponse.json({ message: "关注列表格式无效，请重新读取本地资料。" }, { status: 400 });
   }
-  let payload: { subscriptions?: unknown; historyScholar?: unknown } = {};
-  try {
-    payload = await request.json();
-  } catch {
-    // Use starter subscriptions for malformed bodies.
-  }
-  const subscriptions = validateSubscriptions(payload.subscriptions);
-  const requestedScholar = clean(payload.historyScholar);
-  const historyScholar = requestedScholar || undefined;
-  const { items, failures, totalTasks, coverage, scholars } = await buildFeed(
-    subscriptions,
-    historyScholar,
-  );
-  return response(
-    items,
-    failures,
-    totalTasks,
-    coverage,
-    scholars,
-    historyScholar,
-  );
+  const subscriptions = validateSubscriptions(input);
+  const invalid = keys.reduce((count, key) =>
+    count + (input[key]?.length || 0) - subscriptions[key].length, 0);
+  return buildFeed(subscriptions, {
+    historyScholar: clean(payload.historyScholar, 300) || undefined,
+    refresh: params.get("refresh") === "1",
+    reminder: params.get("reminder") === "1",
+    invalid,
+  });
 }
