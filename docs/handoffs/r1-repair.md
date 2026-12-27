@@ -54,3 +54,13 @@ A4 提交 86e9203。沿用 A2 的全范围更新和 A3 的写入核对。仅为�
 最终 lint、build、Node 186、UI 46、专项 158 项全通过（ledger、lifecycle、portable、recovery、concurrent、coverage）。另做 PowerShell 语法核验。任务、钥匙串、发送及故障采用替身，原生 Windows、两种 macOS 和真实投递均未验。
 
 下一包 B1。
+
+## B1 常规自动化和下载说明
+
+A5 提交 4f3be85。保留原有 pnpm test 和全部断言，普通 Windows CI 另跑 pnpm typecheck、pnpm test:ui 和 pnpm test:repair。测试开发机使用 Node.js 24 和 Edge。处理既有 6 项类型诊断，界面测试按 getByRole 的字符串名称精确匹配，模板入口只描述实际使用的资产请求接口。解析 YAML 核实命令和执行顺序。未触发 GitHub Actions。
+
+工程两项在 r1 分别失败，现本地通过。三个包名的下载与校验示例按 r1 清单逐个比对，并检查对应校验文件。保留最初发布文档，标明阅读时点。README 和[测试说明](../../tests/repair/README.md)区分基础、交互及真实浏览器覆盖。
+
+lint、build、Node 186、UI 46、类型检查通过。首次完整 pnpm test:repair 共 303 项，299 通过，仍有 Q02 两项（11 句、长双语句）与 Q03 两项（提醒读取失败、窄屏）失败，退出非零。如实保留在 CI，F 修复后重跑。D01 的 6 档 Edge 更新、磁盘、再次读取和全新服务会话通过。额外 noUnusedLocals 仅报更新接口两个未调用的学者解析入口，交 C。
+
+下一包 C。

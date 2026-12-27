@@ -39,3 +39,12 @@ jobs:
 
       - name: Build and test
         run: pnpm test
+
+      - name: Type check
+        run: pnpm typecheck
+
+      - name: UI interactions
+        run: pnpm test:ui
+
+      - name: Portable server, offline providers and real Edge
+        run: pnpm test:repair

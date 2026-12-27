@@ -47,7 +47,7 @@ test("100 follows: cancel only the selected stable identity, keep state and move
   expect(sidebar.querySelector(".subscription-name")).toHaveFocus();
   const nextName = initial.subscriptions.scholar[30].label;
   await user.click(within(sidebar).getByRole("button", { name: `取消关注 ${initial.subscriptions.scholar[29].label}` }));
-  expect(within(sidebar).getByRole("button", { name: nextName, exact: true })).toHaveFocus();
+  expect(within(sidebar).getByRole("button", { name: nextName })).toHaveFocus();
   await user.click(sidebar.querySelector<HTMLButtonElement>(".subscription-group:last-child li:last-child .subscription-remove")!);
   expect(document.activeElement).toHaveTextContent("测试关键词 19");
   await waitFor(() => expect(api.data().subscriptions.keyword).toHaveLength(19));
@@ -64,7 +64,7 @@ test("cancel the only item returns keyboard focus to its group summary", async (
   const api = installApi(initial);
   const user = userEvent.setup();
   render(<Home />);
-  const cancel = await screen.findByRole("button", { name: "取消关注 测试期刊 1", exact: true });
+  const cancel = await screen.findByRole("button", { name: "取消关注 测试期刊 1" });
   const summary = cancel.closest("details")!.querySelector("summary");
   cancel.focus();
   await user.keyboard("{Enter}");

@@ -14,6 +14,8 @@
     "start": "vinext start --host 0.0.0.0",
     "test": "pnpm run build && node --test tests/*.test.mjs",
     "test:ui": "vitest run --config vitest.config.ts",
+    "test:repair": "node --test --test-concurrency=1 tests/repair/*.mjs",
+    "typecheck": "tsc --noEmit --incremental false",
     "test:browser": "node tests/browser/sidebar.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "drizzle-kit generate"

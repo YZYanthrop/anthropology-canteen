@@ -35,7 +35,7 @@ const savedReminderStatus = {
     },
   },
   credentialConfigured: true,
-  credentialStatus: "configured" as const,
+  credentialStatus: "configured" as "configured" | "unreadable" | "missing" | "unsupported",
   tested: true,
   scheduler: {
     installed: true,

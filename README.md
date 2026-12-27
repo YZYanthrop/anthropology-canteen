@@ -2,11 +2,11 @@
 
 Anthropology Canteen 是在自己电脑上运行的人类学研究追踪工具。它不需要账号、云数据库，也不需要单独安装 Node.js（便携包自带的运行环境）；关注记录和设置保存在解压后的程序文件夹内。Windows 64 位、macOS Apple Silicon 和 macOS Intel 均有便携包。
 
-当前正式版本是 [Anthropology Canteen v1.3.4 Release（正式下载页）](https://github.com/YZYanthrop/anthropology-canteen/releases/tag/v1.3.4)。
+当前正式版本为 [Anthropology Canteen v1.3.4 r1](https://github.com/YZYanthrop/anthropology-canteen/releases/tag/v1.3.4)。三个平台的下载包均来自同一份源码。请保留旧版文件夹和资料备份，确认升级后能正常打开和保存资料再处理旧版。
 
-v1.3.4 已发布，但未全部 Verified。macOS 版为实验性版本，尚未完成 v1.3.4 的 macOS 原生验收，后台提醒、资料迁移及失败恢复仍存在未验证风险。升级前请保留旧版文件夹和资料备份。
+Windows x64、macOS Apple Silicon 和 Intel 的 r1 原包均已完成有限原生验收，包含启动、保存、重启和空白包隐私检查。Windows 还验证了已有任务时取消授权。另一管理员身份、部分权限限制、Mac 的 Finder 和 Gatekeeper、整机重启及真实邮件收发等仍待验证。macOS 包尚未签名或公证。
 
-Windows 另一管理员身份、真实任务读取权限拒绝及已有任务取消场景仍未验证。 详见[发布说明](docs/releases/v1.3.4.md)。
+详见 [r1 下载文件与发布说明](docs/handoffs/v1.3.4-r1-release.md) 和 [逐项验收结果](docs/handoffs/v1.3.4-r1-verification.md)。[最初的 v1.3.4 说明](docs/releases/v1.3.4.md)记录修订前的情况。此分支后续的本地修复尚未发布。
 
 ## 第一次使用：4 步开始
 
@@ -19,23 +19,23 @@ Windows 另一管理员身份、真实任务读取权限拒绝及已有任务取
 
 不要在 ZIP 预览窗口内双击启动文件。不要只复制其中一个启动文件；运行时需要保留完整的解压文件夹。
 
-## 选择正确的 v1.3.4 下载包
+## 选择正确的 v1.3.4 r1 下载包
 
 ### Windows 64 位电脑
 
-下载：`Anthropology-Canteen-Windows-x64-v1.3.4.zip`
+下载：`Anthropology-Canteen-Windows-x64-v1.3.4-r1.zip`
 
 这是面向 64 位 Windows 的便携包。
 
 ### M1、M2、M3、M4 等 Apple 芯片 Mac
 
-下载：`Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4.zip`
+下载：`Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4-r1.zip`
 
 这类 Mac 在“关于本机”中会显示 Apple M 系列“芯片”。
 
 ### Intel 处理器 Mac
 
-下载：`Anthropology-Canteen-macOS-Intel-x64-v1.3.4.zip`
+下载：`Anthropology-Canteen-macOS-Intel-x64-v1.3.4-r1.zip`
 
 如果不确定 Mac 类型，请打开“ → 关于本机”。看到“芯片：Apple M…”时选择 Apple Silicon arm64；看到“处理器：Intel…”时选择 Intel x64。
 
@@ -223,14 +223,14 @@ SHA-256 是文件的数字摘要，可用于检查下载是否完整。每个正
 Windows PowerShell 示例：
 
 ```powershell
-Get-FileHash ".\Anthropology-Canteen-Windows-x64-v1.3.4.zip" -Algorithm SHA256
+Get-FileHash ".\Anthropology-Canteen-Windows-x64-v1.3.4-r1.zip" -Algorithm SHA256
 ```
 
 macOS Terminal 示例：
 
 ```bash
-shasum -a 256 "Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4.zip"
-shasum -a 256 "Anthropology-Canteen-macOS-Intel-x64-v1.3.4.zip"
+shasum -a 256 "Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4-r1.zip"
+shasum -a 256 "Anthropology-Canteen-macOS-Intel-x64-v1.3.4-r1.zip"
 ```
 
 把命令显示的 64 位摘要与相应 `.sha256` 文件中的摘要比较即可。
@@ -246,13 +246,15 @@ pnpm install
 pnpm dev
 ```
 
-开发验证命令：
+完整开发验证使用 Node.js 24、pnpm 11.9.0 和已安装 Microsoft Edge 的 Windows 环境。先构建再测试，浏览器用例会运行本地便携服务，并使用合成资料与离线来源。测试缺少浏览器时会失败。
 
 ```powershell
 pnpm lint
 pnpm build
-pnpm test:ui
+pnpm typecheck
 node --test tests/*.test.mjs
+pnpm test:ui
+pnpm test:repair
 ```
 
 ## 详细文档
