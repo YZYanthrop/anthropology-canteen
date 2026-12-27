@@ -74,3 +74,11 @@ B1 提交 c645834。以 B1 完整套件中的已通过场景和原界面行为�
 lint、build、Node 186、UI 49、类型检查及额外 noUnusedLocals 通过。browser、coverage、academic、identity、aggregation、journals、recovery 中 D01–03、D05、D08、S01–04、R01、A4 共 158 项通过。没有改变 B1 已记录的 F 待修范围。
 
 下一包 D。
+
+## D 首页状态和交互组件
+
+C 提交 b0e5384。沿用既有 49 项界面测试及 C 的真实浏览器链路。提醒草稿、配置反馈和确认流程归入独立 ReminderSettings，开关在顶部，浮层仍在主容器。关注与提醒弹窗共用 useDialogFocus。useFeedView 负责从输入推导列表、卡片和计数。feed-navigation 包含更新明细和带取消焦点的关注组。首页继续协调读取、导航、搜索和修改，不改变磁盘格式或界面层次。
+
+lint、build、Node 186、UI 49、类型检查通过。Edge 的 D01–09、S01–04、Q01 及新交互对照共 65 项通过。提醒配置写失败时保留草稿，取消丢弃仍可编辑，再次 Escape 明确同意后回到触发按钮，过程中未发送或启用。完整产物作为 E 的同覆盖对照保留于隔离目录，不入库。B1 记录的 Q02 和 Q03 仍待 F。
+
+下一包 E。

@@ -1113,3 +1113,32 @@ test('Q01 single click on >32 MiB archive sends a bounded write and preserves ol
   assert.equal(Object.keys(saved.articleArchive).length, 3001);
   assert.equal(saved.articleArchive.p3002.abstract.length, 11800);
 });
+
+test('D-stage reminder draft remains editable after failed save and restores keyboard focus', async () => {
+  const p = await open(fixture(1));
+  const trigger = p.getByRole('button', { name: '邮件提醒', exact: true });
+  let attempts = 0;
+  await p.route('**/api/reminders/config', route => {
+    attempts++;
+    return route.fulfill({ status: 500, json: { message: '合成配置写入失败' } });
+  });
+  await trigger.press("Enter");
+  const dialog = p.getByRole("dialog", { name: "邮件提醒设置" });
+  await dialog.waitFor();
+  await until(() => dialog.getByLabel("小号邮箱类型").evaluate(e => e === document.activeElement));
+  const recipient = dialog.getByLabel("收件邮箱（常用邮箱）");
+  await recipient.fill("reader@example.invalid");
+  await dialog.getByText("保存第 1 步", { exact: true }).click();
+  await p.getByText("合成配置写入失败").waitFor();
+  assert.equal(attempts, 1);
+  assert.equal(await recipient.inputValue(), "reader@example.invalid");
+  assert.equal(await dialog.getByText("发送测试邮件", { exact: true }).isDisabled(), true);
+  p.once("dialog", prompt => prompt.dismiss());
+  await p.keyboard.press("Escape");
+  assert.ok(await dialog.isVisible());
+  p.once("dialog", prompt => prompt.accept());
+  await p.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await until(() => trigger.evaluate(e => e === document.activeElement));
+  assert.equal(attempts, 1);
+});
