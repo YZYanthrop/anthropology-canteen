@@ -1,9 +1,13 @@
 # r1 后续可靠性修复与渐进重构
 
-- Status: In progress
+- Status: Local verification complete, awaiting review
 - Approved for implementation: yes（2026-12-20 用户明确批准全部 23 项及以下顺序）
 - 分支 codex/r1-repair-1220，审计基线 cba4e88，产品 9d17e4dd7480b571febbad52a2ef5db8a85930b1，发行交接 4cf771023c75b8107829bbfafca72982260d2d4f。版本仍为 1.3.4，未冻结新版本。
 - [原审计](../audits/r1-2026-12-19/README.md)及[验收要求](../audits/r1-2026-12-19/findings.md)逐项生效，历史记录只读。[跟踪表](../work/REPAIR.md)与[执行交接](../handoffs/r1-repair.md)记录结果。
+
+## 执行结果
+
+2026-12-28 完成本地 B0 至 G。G 内增加提醒投递及迁移字段的复审补修，最终受测提交 192069f。参见[验收报告](../handoffs/r1-repair-acceptance.md)。三平台原生、人工和发行操作仍待单独授权。
 
 ## 依赖与验收
 
