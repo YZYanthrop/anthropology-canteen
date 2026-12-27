@@ -362,9 +362,16 @@ test("an initial-check failure removes the new task and restores disabled config
         },
         uninstall: async (config) => {
           events.push("unregister");
+          let removed = false;
           await uninstallScheduler(root, config, {
             platform: "win32",
-            runCommand: successfulSchedulerCommand,
+            runCommand: async (command, args) => {
+              if (removed && args.some(arg => arg.endsWith("inspect-windows-reminder.ps1"))) {
+                return JSON.stringify({ status: "missing", installed: false });
+              }
+              if (args.some(arg => arg.endsWith("unregister-windows-reminder.ps1"))) removed = true;
+              return successfulSchedulerCommand(command, args);
+            },
           });
         },
         persist: async (config) => {

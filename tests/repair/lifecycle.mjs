@@ -25,11 +25,20 @@ function adapters(root, settings) {
   const os = {
     task: "current", denied: false, cancel: false, keychainDenied: false,
     failSettings: false, mail: 0, keychainDeletes: 0, unexpected: [], commands: [],
+    keychainReads: 0, keychainStatus: 'missing', macCalls: [],
+    deliveries: [], receipts: [], failReceipt: false, rejected: false, accept: false,
     homedir: () => root,
     async rename(source, destination) {
       if (os.failSettings && destination === settings) {
         os.failSettings = false;
         throw Object.assign(new Error("Synthetic settings write failure"), { code: "ENOSPC" });
+      }
+      if (os.failReceipt && destination.endsWith("reminder-state.json") &&
+          (await disk(source)).lastSuccessfulSendAt) {
+        throw Object.assign(new Error("Synthetic receipt write failure"), { code: "ENOSPC" });
+      }
+      if (os.failCommit && destination.endsWith(".scheduler-update.json") && (await disk(source)).phase === "committed") {
+        throw new Error("Commit journal rejected by test");
       }
       return rename(source, destination);
     },
@@ -48,12 +57,50 @@ function adapters(root, settings) {
       }
       if (command === "powershell.exe" && script === "unregister-windows-reminder.ps1") {
         if (os.cancel) return fail("ANTHROPOLOGY_CANTEEN_SCHEDULER_ELEVATION_CANCELLED");
-        os.task = "missing";
+        const index = args.indexOf("-TransactionPath");
+        if (index >= 0) {
+          put(args[index + 1], { existed: true, enabled: os.task === "current" }).then(() => {
+            if (os.externalEdit) {
+              os.task = "disabled";
+              return fail("ANTHROPOLOGY_CANTEEN_SCHEDULER_SNAPSHOT_FAILED");
+            }
+            if (!os.keepTask) os.task = "missing";
+            json({ status: "missing", installed: false });
+          }, () => fail("Snapshot failed"));
+          return;
+        }
+        if (!os.keepTask) os.task = "missing";
         return json({ status: "missing", installed: false });
       }
       if (command === "powershell.exe" && script === "register-windows-reminder.ps1" && args.includes("Restore")) {
-        os.task = os.originalTask;
+        if (os.failRestore) return fail("Synthetic restore failure");
+        os.task = os.originalTask || "current";
         return json({ status: "restored" });
+      }
+      if (command === "/bin/launchctl") {
+        const action = args[0];
+        os.macCalls.push(action);
+        if (action === "print") return os.loaded ? done(null, "mock service", "") : fail("Could not find service \"" + os.label + "\" in domain for user gui: 501");
+        if (action === "print-disabled") return done(null, '{"' + os.label + '" => ' + (os.disabled ? "disabled" : "enabled") + '}', "");
+        if (action === "bootout") {
+          if (os.bootoutDenied) return fail("Access is denied");
+          if (!os.keepLoaded) os.loaded = false;
+          return done(null, "", "");
+        }
+        if (action === "bootstrap") os.loaded = true;
+        else if (action === "enable") os.disabled = false;
+        else if (action === "disable") os.disabled = true;
+        else os.unexpected.push([command, action]);
+        return done(null, "", "");
+      }
+      if (command === "/usr/bin/plutil") {
+        const location = os.wrongRoot ? join(root, "old") : root;
+        const values = {
+          WorkingDirectory: location, Label: os.label,
+          ProgramArguments: JSON.stringify([join(location, "runtime", "bin", "node"), join(location, "reminder-worker.mjs")]),
+          StartCalendarInterval: '{"Hour":8,"Minute":0}',
+        };
+        if (values[args[1]]) return done(null, values[args[1]], "");
       }
       os.unexpected.push([command, script]);
       return fail("Blocked unexpected system command");
@@ -69,7 +116,7 @@ function adapters(root, settings) {
           child.emit("close", error ? 1 : 0);
         };
         if (command === "powershell.exe" && args.includes("unprotect") && ["TEST_ONLY", "NEW_TEST_ONLY"].includes(input)) {
-          return finish("synthetic");
+          return finish(input === "NEW_TEST_ONLY" ? "fake-replacement" : "synthetic");
         }
         if (command === "powershell.exe" && args.includes("protect") && input === "fake-replacement") {
           return finish("NEW_TEST_ONLY");
@@ -78,12 +125,23 @@ function adapters(root, settings) {
           os.keychainDeletes++;
           return finish("", os.keychainDenied ? "Keychain operation failed: -25293" : "");
         }
+        if (basename(command) === "anthropology-canteen-keychain" && args[0] === "get") {
+          os.keychainReads++;
+          if (os.keychainStatus === "configured") return finish("synthetic");
+          return finish("", "Keychain operation failed: " + (os.keychainStatus === "missing" ? "-25300" : "-25293"));
+        }
         os.unexpected.push([command, args[0]]);
         return finish("", "Unexpected credential helper blocked");
       } };
       return child;
     },
-    sendMail() {
+    sendMail({ config, message }) {
+      if (os.accept) {
+        os.deliveries.push({ to: config.recipient, id: message.messageId });
+        if (os.rejected) throw new Error("Rejected by fixture");
+        os.receipts.push(message.messageId);
+        return { accepted: [config.recipient] };
+      }
       os.mail++;
       throw new Error("No mail permitted");
     },
@@ -124,7 +182,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
       const result = next(url, context);
       if (url.startsWith(prefix) && /\/(portable-server|reminder-\w+)\.mjs/.test(url)) {
         // Scope the platform to the copied modules; never change the host process.
-        const inject = 'const process = Object.create(globalThis.process, {platform: {value: "' + platform + '"}, env: {value: {}}});\n';
+        const inject = 'const process = Object.create(globalThis.process, {platform: {value: "' + platform + '"}, getuid: {value: () => 501}, env: {value: {}}});\n';
         return { ...result, source: inject + Buffer.from(result.source).toString("utf8") };
       }
       return result;
@@ -155,7 +213,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
     export const spawn = (...args) => fixture.spawn(...args);
     export const homedir = () => fixture.homedir();
     export const renderDigest = () => ({});
-    export const sendMail = () => fixture.sendMail();
+    export const sendMail = (data) => fixture.sendMail(data);
   `);
   await writeFile(join(root, "files.mjs"), `
     export * from "node:fs/promises";
@@ -203,6 +261,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
 
   return { os, api, utils, calls, client, root, sandbox, primary, settings, ledger, config, secret,
     run: () => worker.runReminderOnce({ force: true }),
+    rerun: async () => (await load("reminder-worker.mjs?restart")).runReminderOnce({ force: true }),
     restart: async () => client(await load("portable-server.mjs?restart")) };
 }
 
@@ -451,4 +510,275 @@ test("R05: simulated Keychain refusal is not reported as a successful deletion",
   f.os.keychainDenied = true;
   await assert.rejects(f.utils.deleteReminderSecret(f.root, f.config));
   assert.equal(f.os.keychainDeletes, 1);
+});
+
+// A synthetic transport records only a destination and Message-ID. No host
+// credential, subprocess or network transport is reachable from this copy.
+const pendingKey = "doi:10.1000/unsent";
+async function seedPending(f) {
+  const state = await disk(f.ledger);
+  state.baselineComplete = true;
+  state.baselines["scholar:openalex:A1"] = { followedAt: previous, itemKeys: [], ready: true };
+  state.items[pendingKey] = {
+    firstSeenAt: previous, baseline: false, sentAt: "",
+    article: {
+      id: "W45", title: "Awaiting delivery", doi: "10.1000/unsent", publishedAt: "2025-05-01",
+      authors: ["Person 1"], matches: [{ kind: "scholar", subscriptionId: "openalex:A1", label: "Person 1" }],
+    },
+  };
+  await put(f.ledger, state);
+  f.os.accept = true;
+}
+
+for (const change of ["disable", "recipient", "recovery", "unsubscribe", "run-now disable"]) {
+  test("R04 delivery rechecks " + change + " during delayed provider lookup", async (t) => {
+    const start = Promise.withResolvers(), gate = Promise.withResolvers();
+    const f = await fixture(t, { provider: async () => {
+      start.resolve();
+      await gate.promise;
+      return Response.json({ results: [] });
+    } });
+    await seedPending(f);
+    const request = await f.client();
+    const job = (change === "run-now disable" ? request("run-now") : f.run()).catch(e => e);
+    let update;
+    try {
+      await Promise.race([start.promise, job.then(() => assert.fail("provider not reached"))]);
+      if (change === "unsubscribe") {
+        await f.api.patchLocalDataFile({ subscriptions: { scholar: [], journal: [], keyword: [] } });
+      } else if (change === "recovery") {
+        await put(join(f.root, "data", ".scheduler-update.json"), { phase: "prepared" });
+      } else {
+        update = change === "recipient" ? request("config", "PUT", { recipient: "three@example.invalid" }) : request("disable");
+        const deadline = AbortSignal.timeout(4000);
+        const response = await Promise.race([update, new Promise(resolve => deadline.addEventListener("abort", () => resolve(null)))]);
+        assert.equal(response?.status, 200, "a lookup must not prevent the settings operation");
+      }
+    } finally {
+      gate.resolve();
+      await job;
+      await update;
+    }
+    assert.deepEqual(f.os.deliveries, []);
+    assert.equal((await disk(f.ledger)).items[pendingKey].sentAt, "");
+  });
+}
+
+test("R04 delivery never starts during interrupted scheduler recovery", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await seedPending(f);
+  await put(join(f.root, "data", ".scheduler-update.json"), { phase: "prepared" });
+  const result = await f.run().catch(e => e);
+  assert.deepEqual(f.os.deliveries, []);
+  assert.equal(f.calls.length, 0);
+  assert.ok(result.skipped || result instanceof Error);
+});
+
+test("R03 accepted delivery followed by a failed receipt requires confirmation, never a blind resend", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await seedPending(f);
+  f.os.failReceipt = true;
+  await assert.rejects(f.run());
+  assert.equal(f.os.receipts.length, 1);
+  const before = await disk(f.ledger);
+  assert.deepEqual(before.pendingDigest.itemKeys, [pendingKey]);
+  f.os.failReceipt = false;
+  await f.rerun().catch(() => {});
+  assert.equal(f.os.receipts.length, 1);
+  const request = await f.restart();
+  const status = await (await request("status", "GET")).json();
+  assert.match(status.state.lastError, /核对|确认/);
+  const digest = status.state.uncertainDigest;
+  assert.equal(digest, before.pendingDigest.digestId);
+  assert.equal((await request("delivery", "POST", { digest: "other", decision: "received" })).status, 409);
+  assert.equal((await request("delivery", "POST", { digest, decision: "received" })).status, 200);
+  await f.run();
+  const saved = await disk(f.ledger);
+  assert.equal(saved.pendingDigest, null);
+  assert.ok(saved.items[pendingKey].sentAt);
+  assert.equal(f.os.receipts.length, 1);
+});
+
+test("R03 user may retry one unresolved digest after verifying non-delivery", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await seedPending(f);
+  f.os.failReceipt = true;
+  await assert.rejects(f.run());
+  f.os.failReceipt = false;
+  const digest = (await disk(f.ledger)).pendingDigest.digestId;
+  const request = await f.restart();
+  assert.equal((await request("delivery", "POST", { digest, decision: "retry" })).status, 200);
+  assert.equal((await request("delivery", "POST", { digest, decision: "retry" })).status, 409);
+  assert.equal(f.os.deliveries.length, 1);
+  await f.rerun();
+  assert.deepEqual(f.os.receipts, Array(2).fill("<" + digest + "@anthropology-canteen.local>"));
+  assert.ok((await disk(f.ledger)).items[pendingKey].sentAt);
+});
+
+test("R03 rejected transport retains a retryable digest and sends it once after recovery", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await seedPending(f);
+  f.os.rejected = true;
+  await assert.rejects(f.run());
+  const before = await disk(f.ledger);
+  assert.equal(before.lastResult, "send-failed");
+  assert.equal(before.items[pendingKey].sentAt, "");
+  assert.deepEqual(before.pendingDigest.itemKeys, [pendingKey]);
+  f.os.rejected = false;
+  await f.rerun();
+  await f.run();
+  assert.deepEqual(f.os.receipts, [f.os.deliveries[0].id]);
+  assert.equal(f.os.deliveries.length, 2);
+  assert.equal((await disk(f.ledger)).pendingDigest, null);
+});
+
+test("R03 unreadable credentials persist a failed attempt without losing the outbox", async (t) => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  await seedPending(f);
+  await put(f.secret, { version: 9, ciphertext: "NOT_READABLE" });
+  await assert.rejects(f.run());
+  const failed = await disk(f.ledger);
+  assert.match(failed.lastResult, /failed/);
+  assert.ok(failed.lastError);
+  assert.equal(failed.items[pendingKey].sentAt, "");
+  assert.equal(f.os.deliveries.length, 0);
+  await put(f.secret, { version: 1, ciphertext: "TEST_ONLY" });
+  await f.rerun();
+  assert.equal(f.os.receipts.length, 1);
+});
+
+test("R04 failed task restoration remains observable after restart and blocks more mutations", async (t) => {
+  const f = await fixture(t);
+  f.os.failRestore = f.os.failSettings = true;
+  const request = await f.client();
+  const response = await request("disable");
+  assert.equal(response.ok, false);
+  assert.match((await response.json()).message, /恢复未完成/);
+  const journal = join(f.root, "data", ".scheduler-update.json");
+  const bytes = await readFile(journal);
+  const restart = await f.restart();
+  assert.equal((await (await restart("status", "GET")).json()).scheduler.status, "recovery-required");
+  assert.equal((await restart("disable")).status, 409);
+  assert.deepEqual(await readFile(journal), bytes);
+});
+
+test("R05 public configuration cannot change the installation or point at another credential", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const result = await request("config", "PUT", {
+    installationId: "unrelated-installation", credentialRef: "other", configuredAt: "other",
+    recipient: "changed@example.invalid",
+  });
+  assert.equal(result.status, 200);
+  const next = (await disk(f.settings)).reminders;
+  for (const key of ["installationId", "credentialRef", "configuredAt"]) assert.equal(next[key], f.config[key]);
+  assert.equal(next.recipient, "changed@example.invalid");
+  assert.equal(next.enabled, false);
+  assert.equal(next.testedConfigHash, "");
+});
+
+for (const condition of ["wrong folder", "bootout denied", "still loaded", "settings failure", "disabled", "success"]) {
+  test("R04 simulated LaunchAgent removal verifies " + condition, async (t) => {
+    const f = await fixture(t, { platform: "darwin" });
+    const label = "org.anthropology-canteen.reminder." + f.config.installationId.slice(0, 24);
+    const dir = join(f.root, "Library", "LaunchAgents");
+    await mkdir(dir, { recursive: true });
+    const plist = join(dir, label + ".plist");
+    const bytes = "<plist><dict><key>RunAtLoad</key><true/></dict></plist>";
+    await writeFile(plist, bytes);
+    Object.assign(f.os, {
+      label, loaded: condition !== "disabled", disabled: condition === "disabled",
+      wrongRoot: condition === "wrong folder", bootoutDenied: condition === "bootout denied",
+      keepLoaded: condition === "still loaded", failSettings: condition === "settings failure",
+    });
+    const request = await f.client();
+    const result = await request("disable");
+    if (["disabled", "success"].includes(condition)) {
+      assert.equal(result.status, 200);
+      assert.equal(f.os.loaded, false);
+      assert.equal(f.os.macCalls.includes("bootout"), condition === "success");
+      assert.ok(f.os.macCalls.includes("print"));
+      await assert.rejects(readFile(plist), { code: "ENOENT" });
+    } else {
+      assert.equal(result.ok, false);
+      if (f.os.wrongRoot) assert.ok(!f.os.macCalls.includes("bootout"));
+      assert.equal(await readFile(plist, "utf8"), bytes);
+      assert.equal(f.os.loaded, true);
+      assert.equal((await disk(f.settings)).reminders.enabled, true);
+    }
+  });
+}
+
+for (const outcome of ["missing", "configured", "denied"]) {
+  test("R05 Keychain deletion must confirm " + outcome, async (t) => {
+    const f = await fixture(t, { platform: "darwin" });
+    f.os.keychainStatus = outcome;
+    const operation = f.utils.deleteReminderSecret(f.root, f.config);
+    if (outcome === "missing") await operation;
+    else await assert.rejects(operation);
+    assert.equal(f.os.keychainReads, 1);
+  });
+}
+
+for (const method of ["DELETE", "POST"]) {
+  test("R05 commit journal failure after credential " + method + " keeps disabled files and recovery material", async (t) => {
+    const f = await fixture(t);
+    f.os.failCommit = true;
+    const request = await f.client();
+    const result = await request("credential", method, method === "POST" ? { secret: "fake-replacement" } : undefined);
+    assert.equal(result.ok, false);
+    assert.match((await result.json()).message, /恢复未完成/);
+    assert.equal((await disk(f.settings)).reminders.enabled, false);
+    assert.equal(f.os.task, "missing");
+    if (method === "POST") assert.equal((await disk(f.secret)).ciphertext, "NEW_TEST_ONLY");
+    else await assert.rejects(readFile(f.secret), { code: "ENOENT" });
+    const restart = await f.restart();
+    assert.equal((await (await restart("status", "GET")).json()).scheduler.status, "recovery-required");
+    assert.equal((await restart("disable")).status, 409);
+  });
+}
+
+test("R04 checked Windows helper restricts removal to the exact owner, task path and snapshot", async () => {
+  const script = await readFile(new URL("../../tools/unregister-windows-reminder.ps1", import.meta.url), "utf8");
+  for (const token of ["Get-ReminderExactTask", "Assert-ReminderPreviousTask", "Get-ReminderTaskInspection",
+    "Assert-ReminderTaskArguments", "Export-ScheduledTask", "TransactionPath", "FileMode]::CreateNew", "-TaskPath '\\'"]) {
+    assert.ok(script.includes(token), token);
+  }
+  assert.ok(script.indexOf("Export-ScheduledTask") < script.indexOf("Unregister-ScheduledTask"));
+});
+
+for (const condition of ["disabled", "stale", "missing", "denied"]) {
+  test("R04 scheduled worker checks real ownership before sending when task is " + condition, async (t) => {
+    const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+    await seedPending(f);
+    if (condition === "denied") f.os.denied = true;
+    else f.os.task = condition;
+    const result = await f.run().catch(error => error);
+    assert.ok(result.skipped || result instanceof Error);
+    assert.deepEqual(f.os.deliveries, []);
+    assert.equal((await disk(f.ledger)).items[pendingKey].sentAt, "");
+    assert.ok(f.os.commands.includes("inspect-windows-reminder.ps1"));
+  });
+}
+
+test("R04 second Windows inspection catches a vanished or retained task after removal", async (t) => {
+  const f = await fixture(t);
+  f.os.keepTask = true;
+  const request = await f.client();
+  const result = await request("disable");
+  assert.equal(result.ok, false);
+  assert.equal(f.os.task, "current");
+  assert.equal((await disk(f.settings)).reminders.enabled, true);
+  assert.ok(f.os.commands.filter(v => v === "inspect-windows-reminder.ps1").length >= 2);
+});
+
+test("R04 external edit after snapshot is not rolled back over the user's change", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  f.os.externalEdit = true;
+  const result = await request("disable");
+  assert.equal(result.ok, false);
+  assert.equal(f.os.task, "disabled");
+  assert.equal((await disk(f.settings)).reminders.enabled, true);
+  assert.ok(!f.os.commands.includes("register-windows-reminder.ps1"));
 });

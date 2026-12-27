@@ -21,6 +21,7 @@ import {
   inspectReminderSecret,
   readJsonWithBackup,
   readReminderState,
+  validateReminderState as validateMigrationReminderState,
   saveReminderSecret,
   withDirectoryLock,
   withReminderLock,
@@ -30,7 +31,6 @@ import {
 import {
   getSchedulerStatus,
   schedulerRecoveryPending,
-  uninstallScheduler,
   withSchedulerTransaction,
   WINDOWS_SCHEDULER_PERMISSION_MESSAGE,
 } from "./reminder-scheduler.mjs";
@@ -46,7 +46,6 @@ const pidFile = resolve(dataRoot, "anthropology-canteen-server.pid");
 const runtimeSessionToken = randomUUID();
 const LOCAL_DATA_VERSION = 8;
 const LOCAL_SETTINGS_VERSION = 3;
-const REMINDER_STATE_VERSION = 2;
 const REMINDER_SECRET_VERSION = 1;
 const MIGRATION_SETTINGS_FIELDS = new Set([
   "version",
@@ -924,16 +923,6 @@ function validateMigrationSettings(value) {
   }
 }
 
-function validateMigrationReminderState(value) {
-  if (
-    ![1, REMINDER_STATE_VERSION].includes(value?.version) ||
-    !isPlainObject(value.items) ||
-    !isPlainObject(value.baselines)
-  ) {
-    throw new Error("invalid-reminder-state");
-  }
-}
-
 function validateMigrationReminderSecret(value) {
   if (
     value?.version !== REMINDER_SECRET_VERSION ||
@@ -1218,9 +1207,12 @@ async function ensureSiblingMigration(options = {}) {
     const targetStateIsBlank = !targetState.exists || (
       targetState.value && isBlankReminderState(targetState.value)
     );
-    const targetSecretIsMissing = !targetSecret.exists;
+    const reminders = targetSettings.value?.reminders;
+    const retired = reminders && !reminders.configuredAt && !reminders.enabled && !reminders.testedConfigHash &&
+      reminders.credentialRef && reminders.credentialRef !== reminders.installationId;
+    const targetSecretIsMissing = !targetSecret.exists && !retired && process.platform === "win32";
 
-    const needsBackfill = targetSettings.value && !isBlankLocalSettings(targetSettings.value) &&
+    const needsBackfill = !retired && targetSettings.value && !isBlankLocalSettings(targetSettings.value) &&
       Boolean(reminderIdentity(targetSettings.value)) && (targetStateIsBlank || targetSecretIsMissing);
     if (!targetDataIsEmpty && !needsBackfill) {
       if (["source-scan-failed", "source-scan-incomplete"].includes(reminderMigration?.reason)) reminderMigration = undefined;
@@ -1859,7 +1851,10 @@ async function readReminderStatus() {
   }
   const settings = await readLocalSettingsFile();
   const config = cleanReminderConfig(settings.reminders);
-  const state = await readReminderState(root);
+  const state = await readReminderState(root).catch(() => ({
+    lastResult: "ledger-unreadable",
+    lastError: "无法安全读取提醒账本和备份，已停止投递。请保留两个文件并检查恢复记录。",
+  }));
   const scheduler = await getSchedulerStatus(root, config);
   const credential = await inspectReminderSecret(root, config);
   const publicScheduler = {
@@ -1883,6 +1878,7 @@ async function readReminderStatus() {
       nextDueAt: state.nextDueAt,
       lastError: state.lastError,
       lastResult: state.lastResult,
+      uncertainDigest: state.lastResult === "sending" ? state.pendingDigest?.digestId : undefined,
     },
     ...(reminderMigration ? { reminderMigration } : {}),
     sessionToken: runtimeSessionToken,
@@ -2002,6 +1998,49 @@ export async function enableReminderTransaction({
   }
 }
 
+// Hold the settings lock across the scheduler transaction, including its
+// rollback. A separate tab can still edit articles throughout the operation.
+async function changeReminderSettings(current, next, credentialAction, explicitRemoval = false) {
+  return withDirectoryLock(localSettingsLockPath(), async () => {
+    const latest = await readLocalSettingsFile();
+    if ((latest.reminders.sender || current.sender || latest.reminders.configuredAt) &&
+        !isDeepStrictEqual(latest.reminders, current)) {
+      throw new Error("邮件设置已改变，请重新核对后再操作。");
+    }
+    await withSchedulerTransaction(root, current, async (controls) => {
+      if (explicitRemoval || current.enabled || current.schedulerPath) await controls.uninstall();
+      await writeLocalSettingsFile({ ...latest, reminders: next });
+      if (!credentialAction) return;
+      try {
+        await credentialAction();
+        controls.markIrreversible();
+      } catch (error) {
+        if (error.credentialChanged) controls.markIrreversible();
+        throw error;
+      }
+    });
+  });
+}
+
+async function resolveDelivery(body) {
+  const { digest, decision } = parseJson(textFromBody(body), {}) || {};
+  if (!digest || !["received", "retry"].includes(decision)) return false;
+  return withReminderLock(root, async () => {
+    const state = await readReminderState(root);
+    if (state.lastResult !== "sending" || digest !== state.pendingDigest?.digestId) return false;
+    if (decision === "received") {
+      const sentAt = state.pendingDigest.createdAt || new Date().toISOString();
+      for (const key of state.pendingDigest.itemKeys) state.items[key].sentAt ||= sentAt;
+      state.lastSuccessfulSendAt = sentAt;
+      state.pendingDigest = null;
+    }
+    state.lastResult = decision === "received" ? "confirmed" : "retry-requested";
+    state.lastError = "";
+    await writeReminderState(root, state);
+    return true;
+  }, 0);
+}
+
 async function handleReminders(url, method, body, headers) {
   if (url.pathname !== "/api/reminders/status" && !url.pathname.startsWith("/api/reminders/")) {
     return undefined;
@@ -2018,6 +2057,11 @@ async function handleReminders(url, method, body, headers) {
   }
   try {
     await ensureDataRoot();
+    // The worker takes this lock only for its final recheck and transport.
+    // A slow lookup must not prevent cancellation or a change of recipient.
+    if (url.pathname === "/api/reminders/run-now" && method === "POST") {
+      return await handleReminderMutation(url, method, body, headers);
+    }
     return await withDirectoryLock(resolve(dataRoot, ".reminder-operation.lock"),
       () => handleReminderMutation(url, method, body, headers));
   } catch (error) {
@@ -2044,7 +2088,11 @@ async function handleReminderMutation(url, method, body, headers) {
       if (Object.prototype.hasOwnProperty.call(input || {}, "port") && ![465, 587].includes(Number(input.port))) {
         return jsonResponse({ message: "SMTP 只允许 465（TLS）或 587（STARTTLS），禁止 25 端口。" }, { status: 400 });
       }
-      const next = cleanReminderConfig({ ...current, ...(input || {}), enabled: false, testedConfigHash: "", schedulerPath: "" });
+      const next = cleanReminderConfig({
+        ...current, ...(input || {}), installationId: current.installationId,
+        credentialRef: current.credentialRef, configuredAt: current.configuredAt,
+        enabled: false, testedConfigHash: "", schedulerPath: "",
+      });
       if (!next.sender || !next.recipient) {
         return jsonResponse({ message: "请填写有效的发件邮箱和收件邮箱。" }, { status: 400 });
       }
@@ -2057,31 +2105,34 @@ async function handleReminderMutation(url, method, body, headers) {
       if (next.username !== next.sender) {
         return jsonResponse({ message: "发件地址必须与 SMTP 认证邮箱一致。" }, { status: 400 });
       }
-      if (current.enabled || current.schedulerPath) await uninstallScheduler(root, current);
-      await patchLocalSettingsFile({ reminders: next });
+      await changeReminderSettings(current, next);
       return jsonResponse(await readReminderStatus());
     }
     if (url.pathname === "/api/reminders/credential" && method === "POST") {
-      const input = parseJson(textFromBody(body), {});
-      if (current.enabled || current.schedulerPath) await uninstallScheduler(root, current);
-      await withReminderLock(root, async () => {
-        await saveReminderSecret(root, current, clean(input?.secret, 500));
-      });
+      const secret = clean(parseJson(textFromBody(body), {})?.secret, 500);
+      if (!secret) return jsonResponse({ message: "请输入邮箱授权码。" }, { status: 400 });
       const next = { ...current, testedConfigHash: "", enabled: false, schedulerPath: "", configuredAt: new Date().toISOString() };
-      await patchLocalSettingsFile({ reminders: next });
+      await changeReminderSettings(current, next, () => saveReminderSecret(root, current, secret));
+      reminderMigration = undefined;
       return jsonResponse(await readReminderStatus());
     }
     if (url.pathname === "/api/reminders/credential" && method === "DELETE") {
-      await uninstallScheduler(root, current);
-      await withReminderLock(root, async () => {
-        await deleteReminderSecret(root, current);
-      });
-      const next = { ...current, enabled: false, testedConfigHash: "", schedulerPath: "" };
-      await patchLocalSettingsFile({ reminders: next });
+      // Retire the credential reference before removing its content. An old
+      // folder no longer has the current identity, even after a restart.
+      const next = { ...current, enabled: false, testedConfigHash: "", schedulerPath: "",
+        configuredAt: "", credentialRef: randomUUID() };
+      await changeReminderSettings(current, next, () => deleteReminderSecret(root, current), true);
+      reminderMigration = undefined;
+      return jsonResponse(await readReminderStatus());
+    }
+    if (url.pathname === "/api/reminders/delivery" && method === "POST") {
+      if (!await resolveDelivery(body)) {
+        return jsonResponse({ message: "待核对的邮件已改变，请重新读取状态。" }, { status: 409 });
+      }
       return jsonResponse(await readReminderStatus());
     }
     if (url.pathname === "/api/reminders/test" && method === "POST") {
-      await runReminderJob({ test: true });
+      await runReminderJob({ test: true, operationLocked: true });
       const next = { ...current, testedConfigHash: reminderConfigHash(current) };
       await patchLocalSettingsFile({ reminders: next });
       return jsonResponse(await readReminderStatus());
@@ -2102,7 +2153,7 @@ async function handleReminderMutation(url, method, body, headers) {
         operation: ["enable", "update", "reenable"].includes(input?.operation) ? input.operation : undefined,
         rootPath: root,
         persist: (config) => writeLocalSettingsFile({ ...latestSettings, reminders: config }),
-        runInitialCheck: () => runReminderJob({ force: true }),
+        runInitialCheck: () => runReminderJob({ force: true, operationLocked: true, initial: true }),
         snapshotLedger: () => readReminderState(root),
         restoreLedger: (state) => withReminderLock(
           root,
@@ -2117,9 +2168,8 @@ async function handleReminderMutation(url, method, body, headers) {
       return jsonResponse({ ...(await readReminderStatus()), result });
     }
     if (url.pathname === "/api/reminders/disable" && method === "POST") {
-      await uninstallScheduler(root, current);
       const next = { ...current, enabled: false, schedulerPath: "" };
-      await patchLocalSettingsFile({ reminders: next });
+      await changeReminderSettings(current, next, undefined, true);
       return jsonResponse(await readReminderStatus());
     }
     return jsonResponse({ message: "Unsupported reminder operation." }, { status: 405 });

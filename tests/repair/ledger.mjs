@@ -174,3 +174,81 @@ test("R03: first use is empty, a valid backup retains pending and sent records",
   assert.deepEqual(recovered.pendingDigest, previous.pendingDigest);
   assert.deepEqual(reconcile(recovered, []).map(({ key }) => key), [pending.key]);
 });
+
+test("R02 refollow only resets the changed scope after a successful check", () => {
+  const s = established();
+  const old = reconcile(s, [work])[0].key;
+  const at = "2026-06-03T00:00:00.000Z";
+  const subs = { ...subscriptions, scholar: [{ ...author, followedAt: at }] };
+  assert.deepEqual(reconcile(s, [work], { subs, at, coverage: [] }), []);
+  assert.equal(s.baselineComplete, false);
+  assert.deepEqual(reconcile(s, [work], { subs, at }), []);
+  assert.equal(s.baselines[scope].followedAt, at);
+  assert.equal(s.items[old].sentAt, "");
+  assert.equal(reconcile(s, [{ ...work, id: "W2", title: "Delayed" }], { subs, at }).length, 1);
+});
+
+test("R02 repeat sightings refresh the eligible source of an unsent record", () => {
+  const state = established();
+  const subs = { ...subscriptions, journal: [journal] };
+  const coverage = [success, { ...journalMatch, status: "success" }];
+  reconcile(state, [], { subs, coverage });
+  const [pending] = reconcile(state, [work], { subs, coverage });
+  reconcile(state, [{ ...work, matches: [journalMatch] }], { subs, coverage });
+  const remaining = { ...subs, scholar: [] };
+  assert.deepEqual(reconcile(state, [], { subs: remaining, coverage: coverage.slice(1) }).map(v => v.key), [pending.key]);
+  assert.deepEqual(reconcile(state, [], { subs: { ...remaining, journal: [] }, coverage: [] }), []);
+});
+
+for (const [kind, changes] of [
+  ["future", { version: 3 }], ["corrupt item", { items: { "doi:a": false } }],
+  ["lost scope keys", { baselines: { "journal:1234-5678": { itemKeys: {}, ready: true } } }],
+  ["broken pending digest", { pendingDigest: { digestId: "x", itemKeys: "xx" } }],
+  ["unusable sent timestamp", { items: { "doi:a": { sentAt: true } } }],
+  ["corrupt pending article", { items: { "doi:a": { article: { matches: "x" }, sentAt: "" } } }],
+]) {
+  test("R03 invalid reminder record preserves " + kind + " through import and read", async (t) => {
+    const root = await ledgerDirectory(t);
+    const file = reminderStateFile(root);
+    const bytes = JSON.stringify({ ...emptyReminderState(), ...changes });
+    await writeFile(file, bytes);
+    const main = join(root, "data", "anthropology-canteen-data.json");
+    await writeFile(main, JSON.stringify({ version: 8, subscriptions: { scholar: [], journal: [], keyword: [] }, states: {} }));
+    const { importPortableData } = await import("../../packaging/shared/import-data.mjs");
+    const targetRoot = join(root, "extracted");
+    await assert.rejects(importPortableData({ source: main, targetRoot }));
+    await assert.rejects(readReminderState(root));
+    await assert.rejects(writeReminderState(root, emptyReminderState()));
+    assert.equal(await readFile(file, "utf8"), bytes);
+    await assert.rejects(readFile(reminderStateFile(targetRoot)), { code: "ENOENT" });
+  });
+}
+
+test("R03 only backup is restored byte-for-byte and stale writes cannot erase delivery", async (t) => {
+  const root = await ledgerDirectory(t);
+  const file = reminderStateFile(root);
+  const state = established();
+  const [item] = reconcile(state, [work]);
+  const bytes = JSON.stringify({ ...state, version: 1 });
+  await writeFile(file + ".backup", bytes);
+  const firstRead = await readReminderState(root);
+  const old = await readReminderState(root);
+  assert.equal(await readFile(file, "utf8"), bytes);
+  assert.equal(firstRead.version, 2);
+  firstRead.items[item.key].sentAt = next;
+  await writeReminderState(root, firstRead);
+  await assert.rejects(writeReminderState(root, old));
+  assert.equal((await readReminderState(root)).items[item.key].sentAt, next);
+});
+
+test("R02 a temporarily failed older source still owns late indexing after a new source was baselined", () => {
+  const state = established();
+  const subs = { ...subscriptions, journal: [journal] };
+  const j = { ...journalMatch, status: "success" };
+  const same = { ...work, doi: "10.1234/late", matches: [journalMatch] };
+  assert.deepEqual(reconcile(state, [same], { subs, coverage: [j, { ...success, status: "failed" }] }), []);
+  const pending = reconcile(state, [{ ...same, matches: [journalMatch, scholarMatch] }], { subs, coverage: [success, j] });
+  assert.deepEqual(pending.map(item => item.key), ["doi:10.1234/late"]);
+  state.items[pending[0].key].sentAt = next;
+  assert.deepEqual(reconcile(state, [{ ...same, matches: [scholarMatch] }], { subs, coverage: [success, j] }), []);
+});

@@ -244,7 +244,9 @@ type ReminderStatus = {
     nextDueAt?: string;
     lastError?: string;
     lastResult?: string;
+    uncertainDigest?: string;
   };
+  result?: { skipped?: boolean; reason?: string; warnings?: string[] };
   sessionToken?: string;
 };
 
@@ -1773,7 +1775,10 @@ export default function Home() {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const value = (await response.json().catch(() => ({}))) as ReminderStatus & { message?: string };
-    if (!response.ok) throw new Error(value.message || "邮件提醒操作失败");
+    if (!response.ok) {
+      await loadReminderStatus(false);
+      throw new Error(value.message || "邮件提醒操作失败");
+    }
     if (value.config || value.state) applyReminderStatus(value);
     return value;
   }
@@ -1857,10 +1862,28 @@ export default function Home() {
   async function runReminderNow() {
     setReminderSaving(true);
     try {
-      await reminderRequest("/api/reminders/run-now", "POST");
-      showNotice("已完成一次提醒检查");
+      const { result, state } = await reminderRequest("/api/reminders/run-now", "POST");
+      if (result?.skipped || result?.warnings?.length) {
+        showError(state?.lastError || "本次提醒未完成，请核对设置和上次投递结果。");
+      } else showNotice("已完成一次提醒检查");
     } catch (error) {
       showError(error instanceof Error ? error.message : "提醒检查失败");
+    } finally {
+      setReminderSaving(false);
+    }
+  }
+
+  async function confirmDelivery(decision: "received" | "retry") {
+    const digest = reminderStatus?.state?.uncertainDigest;
+    if (!digest || !window.confirm(decision === "received"
+      ? "确认已收到上次邮件？本次摘要将记为已发送。"
+      : "确定未收到上次邮件？下次检查会重试仍在关注的内容，可能收到重复邮件。")) return;
+    setReminderSaving(true);
+    try {
+      await reminderRequest("/api/reminders/delivery", "POST", { digest, decision });
+      showNotice(decision === "received" ? "已确认收到邮件" : "已安排下次检查时重试");
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "无法记录核对结果");
     } finally {
       setReminderSaving(false);
     }
@@ -1869,8 +1892,8 @@ export default function Home() {
   async function disableReminder(removeCredential = false) {
     setReminderSaving(true);
     try {
-      await reminderRequest("/api/reminders/disable", "POST");
       if (removeCredential) await reminderRequest("/api/reminders/credential", "DELETE");
+      else await reminderRequest("/api/reminders/disable", "POST");
       showNotice(removeCredential ? "提醒已停用，授权码已删除" : "邮件提醒已停用");
     } catch (error) {
       showError(error instanceof Error ? error.message : "邮件提醒停用失败");
@@ -4641,6 +4664,14 @@ export default function Home() {
               <div className="reminder-runtime-status">
                 {reminderRecoveryRequired && <p className="search-warning" role="alert">后台提醒上次更新的恢复未完成。请保留当前和旧版文件夹，处理恢复问题后再操作。</p>}
                 {reminderStatus.state?.lastError && <p className="search-warning" role="alert">上次运行：{reminderStatus.state.lastError}</p>}
+                {reminderStatus.state?.uncertainDigest && (
+                  <div role="group" aria-label="核对上次邮件">
+                    <button type="button" className="secondary-button" disabled={reminderSaving || reminderRecoveryRequired}
+                      onClick={() => void confirmDelivery("received")}>已核对，收到邮件</button>
+                    <button type="button" className="secondary-button" disabled={reminderSaving || reminderRecoveryRequired}
+                      onClick={() => void confirmDelivery("retry")}>未收到，下次重试</button>
+                  </div>
+                )}
                 {reminderNeedsMigration && !reminderRecoveryRequired && <p className="search-warning">设置已保留，请将后台提醒更新到当前文件夹。</p>}
                 {Boolean(reminderStatus.scheduler?.ambiguousTaskCount) && (
                   <p className="search-warning" role="alert">

@@ -116,6 +116,14 @@ function installApi(options: {
       return jsonResponse({ version: 3, openAlexConfigured: false });
     }
     if (url === "/api/reminders/status") return jsonResponse(status);
+    if (url === "/api/reminders/delivery" && init?.method === "POST") {
+      status = { ...status, state: {} };
+      return jsonResponse(status);
+    }
+    if (url === "/api/reminders/credential" && init?.method === "DELETE") {
+      return jsonResponse({ message: "授权码未能删除" }, 500);
+    }
+    if (url === "/api/reminders/disable") return jsonResponse(status);
     if (url === "/api/reminders/config" && init?.method === "PUT") {
       const body = JSON.parse(String(init.body || "{}"));
       status = {
@@ -157,6 +165,39 @@ function installApi(options: {
 describe("Slice C reminder state, accessibility, and narrow layout", () => {
   beforeEach(() => vi.restoreAllMocks());
   afterEach(() => vi.unstubAllGlobals());
+
+  for (const [caption, decision] of [["已核对，收到邮件", "received"], ["未收到，下次重试", "retry"]]) {
+    test("R03 confirm a single uncertain delivery " + decision, async () => {
+      const user = userEvent.setup();
+      const reminderStatus = structuredClone(savedReminderStatus);
+      reminderStatus.state = { lastResult: "sending", lastError: "请核对发信结果", uncertainDigest: "ac-pending" };
+      const { fetchMock } = installApi({ reminderStatus });
+      render(<Home />);
+      await user.click(await screen.findByRole("button", { name: "邮件提醒已开" }));
+      const dialog = await screen.findByRole("dialog");
+      const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+      const btn = within(dialog).getByRole("button", { name: caption });
+      await user.click(btn);
+      expect(fetchMock.mock.calls.filter(([url]) => url === "/api/reminders/delivery")).toHaveLength(0);
+      await user.click(btn);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenCalledWith("/api/reminders/delivery", expect.objectContaining({
+        method: "POST", body: JSON.stringify({ digest: "ac-pending", decision }),
+      }));
+      await waitFor(() => expect(btn).not.toBeInTheDocument());
+    });
+  }
+
+  test("R05 delete submits one request and reports a refused request", async () => {
+    const { fetchMock } = installApi();
+    const user = userEvent.setup();
+    render(<Home />);
+    await user.click(await screen.findByRole("button", { name: "邮件提醒已开" }));
+    await user.click(await screen.findByRole("button", { name: "停用并删除授权码" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/reminders/credential", expect.objectContaining({ method: "DELETE" })));
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/reminders/disable")).toBe(false);
+    expect(await screen.findByText("授权码未能删除")).toBeVisible();
+  });
 
   test("dirty reminder edits are not presented as saved, tested, or active", async () => {
     const user = userEvent.setup();

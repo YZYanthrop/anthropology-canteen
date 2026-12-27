@@ -101,19 +101,13 @@ function validateSettingsSchema(value, label) {
   }
 }
 
-function validateReminderStateSchema(value, label) {
-  if (![1, 2].includes(value.version) || !isObject(value.items) || !isObject(value.baselines)) {
-    throw new Error(`${label} must use reminder state version 1 or 2.`);
-  }
-}
-
 function validateReminderSecretSchema(value, label) {
   if (value.version !== 1 || typeof value.ciphertext !== "string" || !value.ciphertext.trim()) {
     throw new Error(`${label} is not a valid encrypted reminder secret.`);
   }
 }
 
-async function validatedJson(path, label, kind) {
+async function validatedJson(path, label, kind, validateReminderStateSchema) {
   const bytes = await readFile(path);
   let value;
   try {
@@ -221,7 +215,7 @@ export async function importPortableData({ source, targetRoot, transactionOption
   // Packaged tools and the source checkout share the same migration utility.
   const utilityUrl = new URL(basename(dirname(fileURLToPath(import.meta.url))) === "shared"
     ? "../../reminder-utils.mjs" : "../reminder-utils.mjs", import.meta.url);
-  const { installFileTransaction, assertMigrationReady, withDirectoryLock } = await import(utilityUrl.href);
+  const { installFileTransaction, assertMigrationReady, withDirectoryLock, validateReminderState } = await import(utilityUrl.href);
   await checkSource(sourceDirectory, assertMigrationReady);
   await assertNoLiveServer(targetDirectory);
   await assertMigrationReady(targetDirectory);
@@ -234,7 +228,7 @@ export async function importPortableData({ source, targetRoot, transactionOption
     const path = name === DATA_NAME ? dataFile : join(sourceDirectory, name);
     const destination = join(targetDirectory, name);
     const expectedBytes = await readOptional(destination);
-    const bytes = name === DATA_NAME || await exists(path) ? await validatedJson(path, name, kind) : null;
+    const bytes = name === DATA_NAME || await exists(path) ? await validatedJson(path, name, kind, validateReminderState) : null;
     snapshots.push({ path, bytes });
     if (bytes === null) continue;
     const previousBackup = await readOptional(destination + ".backup");

@@ -105,6 +105,10 @@ export async function withSchedulerTransaction(root, config, callback, options =
     await writeDurable(file, JSON.stringify(ticket.record), true);
     const controls = {
       snapshotScheduler: async () => ticket,
+      uninstall: () => uninstallScheduler(root, config, { ...options, transaction: ticket }),
+      // Do not restore an enabled task against a changed credential. Leave
+      // the prepared journal and task backup for explicit recovery.
+      markIrreversible: () => { ticket.credentialChanged = true; },
       install: (next) => installScheduler(root, next, { ...options, transaction: ticket }),
       restoreSettings: async () => {}, // Restored byte-for-byte with the marker below.
       restoreScheduler: async () => {
@@ -112,7 +116,9 @@ export async function withSchedulerTransaction(root, config, callback, options =
         const failures = [];
         if (ticket.record.platform === "win32") {
           try {
-            if (await readOptionalFile(ticket.record.taskSnapshot)) {
+            // Both helpers emit SNAPSHOT_FAILED only before touching the task.
+            // Its XML may already be stale because another user edited it.
+            if (!ticket.snapshotRejected && await readOptionalFile(ticket.record.taskSnapshot)) {
               const output = await runWindowsTaskHelper(root, config, options.runCommand || run,
                 ["-TransactionPath", ticket.record.taskSnapshot, "-Mode", "Restore"]);
               if (JSON.parse(output).status !== "restored") throw new Error("Task restoration did not verify");
@@ -137,6 +143,7 @@ export async function withSchedulerTransaction(root, config, callback, options =
       if (!ticket.closed) await controls.commitScheduler();
       return result;
     } catch (error) {
+      if (!ticket.closed && ticket.credentialChanged) throw recoveryError(error);
       if (!ticket.closed && !ticket.recoveryAttempted) {
         try { await controls.restoreScheduler(); await controls.completeRollback(); }
         catch (restoreError) { throw recoveryError(new AggregateError([error, restoreError])); }
@@ -388,6 +395,7 @@ async function installWindows(root, config, runCommand = run, transaction) {
     registrationOutput = await runWindowsTaskHelper(root, config, runCommand,
       ["-TransactionPath", transaction.record.taskSnapshot, ...(transaction.options.reenable ? ["-Reenable"] : [])]);
   } catch (error) {
+    transaction.snapshotRejected = error.code === "SCHEDULER_SNAPSHOT_FAILED";
     transaction.noTaskMutation = ["SCHEDULER_PERMISSION_DENIED", "SCHEDULER_ELEVATION_CANCELLED", "SCHEDULER_SNAPSHOT_FAILED"].includes(error.code);
     throw error;
   }
@@ -408,18 +416,29 @@ async function installWindows(root, config, runCommand = run, transaction) {
   };
 }
 
-async function uninstallWindows(root, config, runCommand = run) {
+async function uninstallWindows(root, config, runCommand, transaction) {
+  const before = await inspectWindows(root, config, runCommand);
+  if (before.status === "missing") return;
+  if (!before.definitionValid || !["current", "disabled"].includes(before.status)) {
+    throw new Error("无法确认当前文件夹对该任务的归属。请先核对任务或更新到当前文件夹。");
+  }
   const script = resolve(root, "tools", "unregister-windows-reminder.ps1");
-  await runCommand("powershell.exe", [
-    "-NoProfile",
-    "-NonInteractive",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-File",
-    script,
-    "-TaskName",
-    taskName(config),
-  ], { operation: "移除", windowsPermissionHint: true });
+  const snapshot = transaction.record.taskSnapshot;
+  transaction.osAttempted = true;
+  try {
+    await runCommand("powershell.exe", powershellFileArguments(script, [
+      ...windowsTaskArguments(root, config), "-TransactionPath", snapshot,
+    ]), { operation: "移除", windowsPermissionHint: true });
+  } catch (error) {
+    transaction.snapshotRejected = error.code === "SCHEDULER_SNAPSHOT_FAILED";
+    transaction.noTaskMutation = ["SCHEDULER_PERMISSION_DENIED", "SCHEDULER_ELEVATION_CANCELLED",
+      "SCHEDULER_SNAPSHOT_FAILED"].includes(error.code);
+    throw error;
+  }
+  if (!(await readOptionalFile(snapshot))) throw recoveryError();
+  if ((await inspectWindows(root, config, runCommand)).status !== "missing") {
+    throw new Error("任务移除后未通过核对。");
+  }
 }
 
 function launchdPath(config) {
@@ -502,7 +521,7 @@ async function restoreMacSnapshot(snapshot, runCommand) {
   }
 }
 
-async function installMac(root, config, runCommand = run, transaction) {
+async function prepareMacChange(root, config, runCommand, transaction, removing = false) {
   const uid = String(transaction?.options.uid || process.getuid?.() || "");
   if (!uid) throw new Error("无法确定当前 macOS 用户。");
   const plist = transaction?.options.plistPath || launchdPath(config);
@@ -514,12 +533,13 @@ async function installMac(root, config, runCommand = run, transaction) {
   if (loaded && previous === null) {
     throw new Error("无法可靠恢复原 macOS 提醒任务，已停止更新。");
   }
+  if (removing && !previous) return null;
   if (previous) withoutRunAtLoad(previous); // Validate before any OS mutation.
   if (previous) {
     const previousLabel = await runCommand("/usr/bin/plutil", ["-extract", "Label", "raw", "-o", "-", plist]);
     const previousRoot = await runCommand("/usr/bin/plutil", ["-extract", "WorkingDirectory", "raw", "-o", "-", plist]);
     const previousArguments = JSON.parse(await runCommand("/usr/bin/plutil", ["-extract", "ProgramArguments", "json", "-o", "-", plist]));
-    if (previousLabel !== label || !Array.isArray(previousArguments) || previousArguments.length !== 2 ||
+    if ((removing && previousRoot !== root) || previousLabel !== label || !Array.isArray(previousArguments) || previousArguments.length !== 2 ||
         previousArguments[0] !== resolve(previousRoot, "runtime", "bin", "node") ||
         previousArguments[1] !== resolve(previousRoot, "reminder-worker.mjs")) {
       throw new Error("无法确认原 macOS 提醒任务归属，已停止更新。");
@@ -531,6 +551,13 @@ async function installMac(root, config, runCommand = run, transaction) {
   transaction.record.mac = snapshot;
   await saveTransaction(transaction, "prepared");
   transaction.restorePlatform = () => restoreMacSnapshot(snapshot, runCommand);
+  return snapshot;
+}
+
+async function installMac(root, config, runCommand, transaction) {
+  const { uid, plist, label, loaded, disabled, reenable, bytes } =
+    await prepareMacChange(root, config, runCommand, transaction);
+  const previous = bytes;
   const [hour, minute] = config.schedule.time.split(":").map(Number);
   const plistText = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -563,26 +590,23 @@ async function installMac(root, config, runCommand = run, transaction) {
   return { label: launchdLabel(config), platform: "macos", path: root, plist };
 }
 
-async function uninstallMac(root, config, runCommand = run) {
-  const uid = String(process.getuid?.() || "");
-  const plist = launchdPath(config);
-  if (uid) {
-    try {
-      await runCommand("/bin/launchctl", ["bootout", `gui/${uid}`, plist], {
-        operation: "卸载 macOS 提醒任务",
-      });
-    } catch {
-      // The job may already be unloaded.
-    }
-    try {
-      await runCommand("/bin/launchctl", ["bootout", `gui/${uid}/${launchdLabel(config)}`], {
-        operation: "卸载 macOS 提醒任务",
-      });
-    } catch {
-      // The label may already be unloaded.
-    }
+async function uninstallMac(root, config, runCommand, transaction) {
+  const snapshot = await prepareMacChange(root, config, runCommand, transaction, true);
+  if (!snapshot) return;
+  const { uid, label, plist, loaded, bytes } = snapshot;
+  if (loaded) {
+    await runCommand("/bin/launchctl", ["bootout", `gui/${uid}/${label}`]);
+    if (await macJobLoaded(uid, label, runCommand)) throw new Error("macOS 任务仍在运行。");
   }
-  await unlink(plist).catch(() => {});
+  const current = await readOptionalFile(plist);
+  if (current?.toString("base64") !== bytes) {
+    transaction.restorePlatform = async () => { throw recoveryError(); };
+    throw new Error("任务定义已改变，已停止移除。");
+  }
+  await unlink(plist);
+  if (await readOptionalFile(plist) || await macJobLoaded(uid, label, runCommand)) {
+    throw new Error("macOS 任务移除后未通过核对。");
+  }
 }
 
 export async function installScheduler(root, config, options = {}) {
@@ -607,9 +631,13 @@ export async function installScheduler(root, config, options = {}) {
 export async function uninstallScheduler(root, config, options = {}) {
   const platform = options.platform || process.platform;
   const runCommand = options.runCommand || run;
-  if (platform === "win32") await uninstallWindows(root, config, runCommand);
-  else if (platform === "darwin") await uninstallMac(root, config, runCommand);
-  await unlink(schedulerMarker(root)).catch(() => {});
+  if (!options.transaction) {
+    return withSchedulerTransaction(root, config, ({ uninstall }) => uninstall(), options);
+  }
+  if (platform === "win32") await uninstallWindows(root, config, runCommand, options.transaction);
+  else if (platform === "darwin") await uninstallMac(root, config, runCommand, options.transaction);
+  else throw new Error("当前平台无法核对后台任务。");
+  await rm(schedulerMarker(root), { force: true });
 }
 
 export async function getSchedulerStatus(root, config, options = {}) {

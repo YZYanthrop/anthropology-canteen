@@ -7,18 +7,14 @@ import {
   readReminderState,
   readReminderSecret,
   sanitizeArticle,
+  withDirectoryLock,
   withReminderLock,
   writeReminderState,
 } from "./reminder-utils.mjs";
+import { getSchedulerStatus, schedulerRecoveryPending } from "./reminder-scheduler.mjs";
 import { renderDigest, sendMail } from "./reminder-mail.mjs";
-import {
-  fetchFeedForReminder,
-  patchLocalDataFile,
-  readLocalDataFile,
-  readLocalSettingsFile,
-} from "./portable-server.mjs";
 
-const ROOT = fileURLToPath(new URL(".", import.meta.url));
+const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
 
 function nowIso() {
   return new Date().toISOString();
@@ -29,7 +25,7 @@ function articleKey(article) {
   if (doi) return `doi:${doi}`;
   const title = String(article.title || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const year = String(article.publishedAt || "").slice(0, 4);
-  const author = String(article.authors?.[0]?.name || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const author = String(article.authors?.[0]?.name || article.authors?.[0] || "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!title) {
     const stable = String(article.id || "").trim();
     if (stable) return `id:${stable}`;
@@ -144,157 +140,287 @@ export function reconcileReminderState(state, subscriptions, feed, startedAt) {
   return reconcileCheckedState(state, feed, startedAt, checkedScopes(subscriptions, subscriptions, feed));
 }
 
-function reconcileCheckedState(state, feed, startedAt, { scopes, checked }) {
-  const items = checked.size ? feed.items.map(sanitizeArticle) : [];
-  const legacyCounts = new Map();
-  const keysByScope = new Map();
-  for (const scope of scopes) {
-    legacyCounts.set(scope.legacyKey, (legacyCounts.get(scope.legacyKey) || 0) + 1);
+function matchingSourceKeys(article, scopes, names) {
+  const result = new Set();
+  for (const match of article.matches || []) {
+    if (match.kind !== "journal" && match.kind !== "scholar") continue;
+    const key = match.subscriptionId
+      ? match.kind + ":" + scopeId(match.kind, match.subscriptionId)
+      : names.get(legacyScopeKey(match.kind, match.label));
+    if (key && scopes.has(key)) result.add(key);
   }
-  for (const item of items) {
-    const key = articleKey(item);
-    for (const scope of articleScopes(item)) {
-      if (!checked.has(scope)) continue;
-      if (!keysByScope.has(scope)) keysByScope.set(scope, new Set());
-      keysByScope.get(scope).add(key);
+  return result;
+}
+
+function indexScopes(scopes) {
+  const current = new Map();
+  const names = new Map();
+  for (const scope of scopes) {
+    current.set(scope.key, scope);
+    names.set(scope.legacyKey, names.has(scope.legacyKey) ? null : scope.key);
+  }
+  return { current, names };
+}
+
+function newFollow(scope, baseline) {
+  return Boolean(baseline?.followedAt && scope.followedAt &&
+    Date.parse(scope.followedAt) > Date.parse(baseline.followedAt));
+}
+
+function pendingReminderItems(state, subscriptions) {
+  const { current, names } = indexScopes(subscriptionScopes(subscriptions));
+  const pending = [];
+  for (const [key, entry] of Object.entries(state.items)) {
+    if (entry.baseline || entry.sentAt || !entry.article) continue;
+    for (const source of matchingSourceKeys(entry.article, current, names)) {
+      const scope = current.get(source);
+      if (newFollow(scope, state.baselines[source]) ||
+          Date.parse(scope.followedAt) > Date.parse(entry.firstSeenAt)) continue;
+      pending.push({ key, article: entry.article });
+      break;
     }
   }
+  return pending.sort((a, b) => Date.parse(b.article.publishedAt) - Date.parse(a.article.publishedAt));
+}
+
+function ledgerKey(article, items) {
+  const key = articleKey(article);
+  if (article.doi || Object.hasOwn(items, key)) return key;
+  // r1 normalized bylines to strings, then hashed an empty author. Reuse
+  // the original key only when its own snapshot identifies this work.
+  const legacy = articleKey({ ...article, authors: [] });
+  const original = items[legacy]?.article;
+  if (original && (articleKey(original) === key ||
+      (original.id && original.id !== original.title.toLowerCase() && original.id === article.id))) return legacy;
+  return key;
+}
+
+function combineMatches(previous, current) {
+  const matches = new Map();
+  for (const match of [...previous, ...current]) {
+    const key = match.kind + ":" + (match.subscriptionId || match.label);
+    matches.set(key, match);
+  }
+  return [...matches.values()];
+}
+
+function reconcileCheckedState(state, feed, startedAt, { scopes, checked }) {
+  const { current, names } = indexScopes(scopes);
+  const byScope = new Map();
+  const works = new Map();
+  for (const row of checked.size ? feed.items : []) {
+    const article = sanitizeArticle(row);
+    const sources = [...matchingSourceKeys(article, current, names)].filter(key => checked.has(key));
+    if (!sources.length) continue;
+    const key = ledgerKey(article, state.items);
+    const record = works.get(key) || { article, sources: new Set() };
+    if (record.article !== article) record.article.matches = combineMatches(record.article.matches, article.matches);
+    works.set(key, record);
+    for (const source of [...sources, ...articleScopes(article).filter(id => id.startsWith("keyword:") && checked.has(id))]) {
+      if (!byScope.has(source)) byScope.set(source, new Set());
+      byScope.get(source).add(key);
+    }
+    for (const source of sources) record.sources.add(source);
+  }
+  const baselineKeys = new Map();
   for (const scope of scopes) {
     if (!checked.has(scope.key)) continue;
-    if (!state.baselines[scope.key]) {
-      // Baselines written with an older ISSN spelling or an unambiguous
-      // historical label can still be reused. Never borrow a namesake's data.
+    let baseline = state.baselines[scope.key];
+    if (!baseline) {
       const oldKey = state.baselines[scope.storedKey] ? scope.storedKey :
-        legacyCounts.get(scope.legacyKey) === 1 ? scope.legacyKey : null;
+        names.get(scope.legacyKey) === scope.key ? scope.legacyKey : null;
       if (oldKey && oldKey !== scope.key && state.baselines[oldKey]) {
-        state.baselines[scope.key] = state.baselines[oldKey];
+        baseline = state.baselines[scope.key] = state.baselines[oldKey];
         delete state.baselines[oldKey];
       }
     }
-    if (!state.baselines[scope.key]?.ready) {
-      state.baselines[scope.key] = {
+    if (!baseline?.ready || newFollow(scope, baseline)) {
+      baseline = state.baselines[scope.key] = {
         followedAt: scope.followedAt || startedAt,
-        itemKeys: [...(keysByScope.get(scope.key) || [])],
+        itemKeys: [...(byScope.get(scope.key) || [])],
         ready: true,
       };
     }
+    baselineKeys.set(scope.key, new Set(baseline.itemKeys));
   }
-
-  const knownKeys = new Set(Object.keys(state.items));
-  for (const article of items) {
-    const key = articleKey(article);
-    if (!key || knownKeys.has(key)) continue;
-    const matchedScopes = articleScopes(article).filter(
-      (scope) => checked.has(scope) && !scope.startsWith("keyword:"),
-    );
-    if (!matchedScopes.length) continue;
-    const isBaseline = matchedScopes.some((scope) =>
-      state.baselines[scope]?.itemKeys.includes(key),
-    );
+  for (const [key, { article, sources }] of works) {
+    const old = state.items[key];
+    if (old) {
+      // A baseline entry uses firstSeenAt as a synthetic sentAt. Only an
+      // older, independently checked source can turn it into a late sighting.
+      if (old.baseline && old.article && old.firstSeenAt && old.sentAt === old.firstSeenAt &&
+          [...sources].some(source => !baselineKeys.get(source)?.has(key) &&
+            Date.parse(current.get(source).followedAt) < Date.parse(old.firstSeenAt) &&
+            !matchingSourceKeys(old.article, current, names).has(source))) {
+        old.baseline = false;
+        old.sentAt = "";
+      }
+      if (!old.baseline && !old.sentAt) {
+        article.matches = combineMatches(old.article?.matches || [], article.matches);
+        old.article = article;
+      }
+      continue;
+    }
+    // A new source cannot suppress late indexing on an existing one.
+    const baseline = [...sources].every(source => baselineKeys.get(source)?.has(key));
     state.items[key] = {
-      firstSeenAt: startedAt,
-      baseline: isBaseline,
-      sentAt: isBaseline ? startedAt : "",
-      article,
+      firstSeenAt: startedAt, baseline, sentAt: baseline ? startedAt : "", article,
     };
-    knownKeys.add(key);
   }
-
-  state.baselineComplete = scopes.every(
-    (scope) => Boolean(state.baselines[scope.key]?.ready),
-  );
-  return Object.entries(state.items)
-    .filter(([, item]) => item && !item.baseline && !item.sentAt && item.article)
-    .map(([key, item]) => ({ key, article: item.article }))
-    .sort(
-      (a, b) =>
-        Date.parse(b.article.publishedAt || "") -
-        Date.parse(a.article.publishedAt || ""),
-    );
+  state.baselineComplete = scopes.every(scope =>
+    state.baselines[scope.key]?.ready && !newFollow(scope, state.baselines[scope.key]));
+  return pendingReminderItems(state, {
+    scholar: scopes.filter(s => s.kind === "scholar").map(s => s.subscription),
+    journal: scopes.filter(s => s.kind === "journal").map(s => s.subscription),
+  });
 }
 
-async function processReminder({ force = false, test = false } = {}) {
-  const settings = await readLocalSettingsFile();
-  const config = cleanReminderConfig(settings.reminders);
-  if (test) {
-    const password = await readReminderSecret(ROOT, config);
-    if (!password) throw new Error("邮箱授权码未配置或无法从系统安全存储读取。");
-    await sendMail({ root: ROOT, config, password, message: renderDigest({ items: [], test: true }) });
-    return { sent: true, test: true };
-  }
-  if (!config.enabled) return { skipped: true, reason: "disabled" };
+const operationLock = resolve(ROOT, "data", ".reminder-operation.lock");
 
+async function withDeliveryAccess(operationLocked, callback) {
+  if (operationLocked) return callback();
+  // Activation and manual recovery own the operation lock first. Never
+  // wait for that lock while holding the ledger lock in the opposite order.
+  let entered = false;
+  try {
+    return await withDirectoryLock(operationLock, () => { entered = true; return callback(); }, 0);
+  } catch (error) {
+    if (entered || error.code !== "LOCK_BUSY") throw error;
+    return { skipped: true, reason: "operation-in-progress" };
+  }
+}
+
+async function deliverPending(state, config, startedAt, warnings, subscriptions) {
+  const { readLocalDataFile, readLocalSettingsFile } = await import("./portable-server.mjs");
+  const pending = pendingReminderItems(state, subscriptions);
+  const selected = pending.slice(0, 50);
+  const keys = selected.map(item => item.key);
+  const digest = state.pendingDigest && isDeepStrictEqual(state.pendingDigest.itemKeys, keys)
+    ? state.pendingDigest.digestId : digestId(keys);
+  state.pendingDigest = { digestId: digest, itemKeys: keys, createdAt: startedAt };
+  const scheduler = await getSchedulerStatus(ROOT, config);
+  if (!scheduler.installed || scheduler.status !== "current") {
+    state.lastResult = "task-unverified";
+    state.lastError = "无法确认当前文件夹的后台任务仍在运行，本次未发送。请核对提醒设置。";
+    await writeReminderState(ROOT, state);
+    return { skipped: true, reason: "task-unverified" };
+  }
+  const message = renderDigest({
+    items: selected.map(item => item.article), format: config.format, warnings, omitted: pending.length - selected.length,
+  });
+  const password = await readReminderSecret(ROOT, config);
+  if (!password) {
+    state.lastResult = "credential-failed";
+    state.lastError = "邮箱授权码未配置或无法从系统安全存储读取。";
+    await writeReminderState(ROOT, state);
+    throw new Error(state.lastError);
+  }
+
+  // Persist the uncertain interval before submitting. A crash after SMTP
+  // acceptance cannot safely be distinguished from a crash during submission.
+  state.lastResult = "sending";
+  state.lastError = "上次邮件的投递结果尚未确认。请先核对收件箱及垃圾邮件，再选择是否重试。";
+  await writeReminderState(ROOT, state);
+  const latest = await readLocalDataFile();
+  if (await schedulerRecoveryPending(ROOT) ||
+      !isDeepStrictEqual(config, (await readLocalSettingsFile()).reminders) ||
+      !isDeepStrictEqual(subscriptions, latest.subscriptions)) {
+    state.lastResult = "changed";
+    state.lastError = "关注或提醒设置已改变，本次未投递。";
+    await writeReminderState(ROOT, state);
+    return { skipped: true, reason: "changed" };
+  }
+  try {
+    await sendMail({
+      root: ROOT, config, password,
+      message: { ...message, messageId: "<" + digest + "@anthropology-canteen.local>" },
+    });
+  } catch (error) {
+    state.lastError = "邮件发送失败，请检查邮箱设置后重试。";
+    state.lastResult = "send-failed";
+    await writeReminderState(ROOT, state);
+    throw error;
+  }
+  const sentAt = nowIso();
+  for (const key of keys) state.items[key].sentAt = sentAt;
+  state.pendingDigest = null;
+  state.lastSuccessfulSendAt = sentAt;
+  state.lastResult = "sent-" + keys.length;
+  state.lastError = warnings.join("；");
+  try {
+    await writeReminderState(ROOT, state);
+  } catch (error) {
+    // Never turn an acknowledgement failure into a retryable SMTP rejection.
+    throw new Error("邮件已提交，但未能保存发信记录。请先核对收件箱，避免重复发送。", { cause: error });
+  }
+  return { sent: true, count: keys.length, omitted: pending.length - keys.length, nextDueAt: state.nextDueAt, warnings };
+}
+
+async function processReminder({ force = false, test = false, operationLocked = false, initial = false } = {}) {
+  // Pure reconciliation must not install Vinext fetch hooks in the caller.
+  const { fetchFeedForReminder, patchLocalDataFile, readLocalDataFile, readLocalSettingsFile } =
+    await import("./portable-server.mjs");
+  if (test) {
+    return withDeliveryAccess(operationLocked, async () => {
+      if (await schedulerRecoveryPending(ROOT)) throw new Error("后台提醒恢复未完成，不能测试发信。");
+      const config = (await readLocalSettingsFile()).reminders;
+      const password = await readReminderSecret(ROOT, config);
+      if (!password) throw new Error("邮箱授权码未配置或无法从系统安全存储读取。");
+      await sendMail({ root: ROOT, config, password, message: renderDigest({ items: [], test: true }) });
+      return { sent: true, test: true };
+    });
+  }
   return withReminderLock(ROOT, async () => {
+    if (!initial && await schedulerRecoveryPending(ROOT)) return { skipped: true, reason: "recovery-required" };
+    const config = cleanReminderConfig((await readLocalSettingsFile()).reminders);
+    if (!config.enabled) return { skipped: true, reason: "disabled" };
     const state = await readReminderState(ROOT);
+    if (state.lastResult === "sending" && state.pendingDigest) {
+      if (initial) throw new Error("请先核对上次邮件的投递结果。");
+      return { skipped: true, reason: "delivery-unknown" };
+    }
     if (!dueNow(config, state, force) && !state.pendingDigest) {
       return { skipped: true, reason: "not-due", nextDueAt: state.nextDueAt };
     }
     const startedAt = nowIso();
     state.lastAttemptAt = startedAt;
-    const data = await readLocalDataFile();
-    const feed = await fetchFeedForReminder(data.subscriptions);
-    // Another page may have refreshed or changed the watchlist during lookup.
-    // Compare under the write lock and use the latest follows even when the
-    // cache write is skipped. Baselines still use the full checked collection.
-    const mergedData = await patchLocalDataFile(
-      { feed: { ...feed, items: feed.items.slice(0, 120) } },
-      { base: data, skipStaleFeed: true },
-    );
-    const coverage = checkedScopes(mergedData.subscriptions, data.subscriptions, feed);
-    const pending = reconcileCheckedState(state, feed, startedAt, coverage);
-
-    const warnings = Array.isArray(feed.warnings) ? feed.warnings.slice(0, 8) : [];
-    const hasFailedCoverage = !coverage.complete;
-    if (hasFailedCoverage && !warnings.length) {
-      warnings.push("部分关注项尚未完成检查，将在下次检查时重试。");
-    }
-    if (!pending.length) {
-      state.lastCheckAt = startedAt;
-      if (!hasFailedCoverage) state.lastSuccessfulCheckAt = startedAt;
-      state.lastResult = hasFailedCoverage ? "partial-failure" : "no-updates";
-      state.lastError = warnings.length ? warnings.join("；") : "";
-      state.nextDueAt = nextDueAt(config, new Date());
-      await writeReminderState(ROOT, state);
-      return { sent: false, count: 0, nextDueAt: state.nextDueAt, warnings };
-    }
-
-    const selected = pending.slice(0, 50);
-    const omitted = pending.length - selected.length;
-    const selectedKeys = selected.map((item) => item.key);
-    const digest = state.pendingDigest?.digestId && state.pendingDigest.itemKeys.join("|") === selectedKeys.join("|")
-      ? state.pendingDigest.digestId
-      : digestId(selectedKeys);
-    state.pendingDigest = { digestId: digest, itemKeys: selectedKeys, createdAt: startedAt };
-    await writeReminderState(ROOT, state);
-    const password = await readReminderSecret(ROOT, config);
-    if (!password) throw new Error("邮箱授权码未配置或无法从系统安全存储读取。");
+    let data, feed;
     try {
-      await sendMail({
-        root: ROOT,
-        config,
-        password,
-        message: { ...renderDigest({ items: selected.map((item) => item.article), format: config.format, warnings, omitted }), messageId: `<${digest}@anthropology-canteen.local>` },
-      });
+      data = await readLocalDataFile();
+      feed = await fetchFeedForReminder(data.subscriptions);
     } catch (error) {
-      state.lastError = String(error?.message || error).slice(0, 600);
-      state.lastResult = "send-failed";
+      state.lastResult = "check-failed";
       state.lastCheckAt = startedAt;
+      state.lastError = "提醒检查失败，已保留上次成功记录和待发邮件。请检查本地资料与数据来源。";
       await writeReminderState(ROOT, state);
       throw error;
     }
-    const sentAt = nowIso();
-    for (const key of selectedKeys) {
-      if (state.items[key]) state.items[key].sentAt = sentAt;
-    }
-    state.pendingDigest = null;
-    state.lastCheckAt = startedAt;
-    if (!hasFailedCoverage) state.lastSuccessfulCheckAt = sentAt;
-    state.lastSuccessfulSendAt = sentAt;
-    state.lastResult = `sent-${selected.length}`;
-    state.lastError = warnings.length ? warnings.join("；") : "";
-    state.nextDueAt = nextDueAt(config, new Date());
-    await writeReminderState(ROOT, state);
-    return { sent: true, count: selected.length, omitted, nextDueAt: state.nextDueAt, warnings };
+    return withDeliveryAccess(operationLocked, async () => {
+      if ((!initial && await schedulerRecoveryPending(ROOT)) ||
+          !isDeepStrictEqual((await readLocalSettingsFile()).reminders, config)) {
+        return { skipped: true, reason: "changed" };
+      }
+      const current = await patchLocalDataFile(
+        { feed: { ...feed, items: feed.items.slice(0, 120) } },
+        { base: data, skipStaleFeed: true },
+      );
+      const coverage = checkedScopes(current.subscriptions, data.subscriptions, feed);
+      const pending = reconcileCheckedState(state, feed, startedAt, coverage);
+      const warnings = Array.isArray(feed.warnings) ? feed.warnings.slice(0, 8) : [];
+      if (!coverage.complete && !warnings.length) warnings.push("部分关注项尚未完成检查，将在下次检查时重试。");
+      state.lastCheckAt = startedAt;
+      if (coverage.complete) state.lastSuccessfulCheckAt = startedAt;
+      state.nextDueAt = nextDueAt(config, new Date());
+      if (pending.length && !initial) {
+        return deliverPending(state, config, startedAt, warnings, current.subscriptions);
+      }
+      // Activation is still reversible. Do not submit mail inside that transaction.
+      if (!pending.length) state.pendingDigest = null;
+      state.lastResult = !coverage.complete ? "partial-failure" : pending.length ? "pending" : "no-updates";
+      state.lastError = warnings.join("；");
+      await writeReminderState(ROOT, state);
+      return { sent: false, count: 0, nextDueAt: state.nextDueAt, warnings };
+    });
   });
 }
 

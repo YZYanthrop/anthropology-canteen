@@ -145,7 +145,7 @@ function cleanReminderState(value) {
     state.pendingDigest = {
       digestId: cleanString(value.pendingDigest.digestId, 160),
       itemKeys: Array.isArray(value.pendingDigest.itemKeys)
-        ? value.pendingDigest.itemKeys.slice(0, 200).map((item) => cleanString(item, 500)).filter(Boolean)
+        ? value.pendingDigest.itemKeys.map((item) => cleanString(item, 500)).filter(Boolean)
         : [],
       createdAt: cleanString(value.pendingDigest.createdAt, 80),
     };
@@ -196,17 +196,53 @@ export function sanitizeArticle(value) {
   };
 }
 
+// Validate before normalization. Silently dropping a malformed item would
+// lose either delivery evidence or the user's only copy of the outbox.
+export function validateReminderState(value) {
+  const record = item => item && typeof item === "object" && !Array.isArray(item);
+  const validKey = key => typeof key === "string" && key.length > 0 &&
+    key === cleanString(key, 500) && key !== "__proto__";
+  const stamp = time => time === undefined || time === "" ||
+    (typeof time === "string" && time.length <= 80 && Number.isFinite(Date.parse(time)));
+  function requireField(ok) {
+    if (!ok) throw new Error("invalid-reminder-state");
+  }
+  if (value?.version > REMINDER_STATE_VERSION) throw new Error("unsupported-reminder-state");
+  requireField([1, REMINDER_STATE_VERSION].includes(value?.version) && record(value.items) && record(value.baselines));
+  for (const name of ["enabledAt", "lastAttemptAt", "lastCheckAt", "lastSuccessfulCheckAt", "lastSuccessfulSendAt", "nextDueAt"]) {
+    requireField(stamp(value[name]));
+  }
+  for (const [key, baseline] of Object.entries(value.baselines)) {
+    requireField(validKey(key) && record(baseline) && stamp(baseline.followedAt) &&
+      typeof baseline.ready === "boolean" && Array.isArray(baseline.itemKeys) && baseline.itemKeys.every(validKey));
+  }
+  for (const [key, item] of Object.entries(value.items)) {
+    requireField(validKey(key) && record(item) && stamp(item.sentAt) && stamp(item.firstSeenAt) &&
+      (item.baseline === undefined || typeof item.baseline === "boolean"));
+    const article = item.article;
+    if (!article && (item.sentAt || item.baseline)) continue;
+    requireField(record(article) && typeof article.title === "string" && article.title.trim() &&
+      Array.isArray(article.matches) && article.matches.every(m => record(m) &&
+        ["journal", "scholar", "keyword"].includes(m.kind) &&
+        (typeof m.subscriptionId === "string" || typeof m.label === "string")) &&
+      (article.authors === undefined || (Array.isArray(article.authors) &&
+        article.authors.every(a => typeof (a?.name ?? a) === "string"))));
+  }
+  const pending = value.pendingDigest;
+  if (pending != null) {
+    requireField(record(pending) && typeof pending.digestId === "string" && pending.digestId.trim() &&
+      pending.digestId.length <= 160 && stamp(pending.createdAt) && Array.isArray(pending.itemKeys) &&
+      pending.itemKeys.length && pending.itemKeys.every(key => validKey(key) && Object.hasOwn(value.items, key)));
+  }
+  if (value.lastResult === "sending") requireField(pending);
+}
+
 export async function readReminderState(root = MODULE_ROOT) {
-  const file = reminderStateFile(root);
   try {
-    return cleanReminderState(JSON.parse(await readFile(file, "utf8")));
+    return cleanReminderState(await readJsonWithBackup(reminderStateFile(root), validateReminderState));
   } catch (error) {
-    try {
-      return cleanReminderState(JSON.parse(await readFile(`${file}.backup`, "utf8")));
-    } catch {
-      if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
-      return emptyReminderState();
-    }
+    if (error.code === "ENOENT") return emptyReminderState();
+    throw error;
   }
 }
 
@@ -271,6 +307,7 @@ export async function writeJsonAtomic(file, value, options = {}) {
     try {
       options.validate?.(value);
       const current = original === null ? null : validatedJson(original, options.validate);
+      options.checkCurrent?.(current);
       if (options.validate || options.validatePair || Object.hasOwn(options, "expectedBytes")) {
         saved = await optionalBytes(backup);
         if (saved !== null) {
@@ -483,8 +520,20 @@ export async function installFileTransaction(files, options = {}) {
 }
 
 export async function writeReminderState(root, value) {
+  validateReminderState(value);
   const state = cleanReminderState(value);
-  await writeJsonAtomic(reminderStateFile(root), state);
+  await writeJsonAtomic(reminderStateFile(root), state, {
+    validate: validateReminderState,
+    checkCurrent(current) {
+      // Baseline-only records can be rolled back by a failed activation.
+      // An acknowledged delivery must never be rolled back.
+      for (const [key, item] of Object.entries(current?.items || {})) {
+        if (item.sentAt && !item.baseline && state.items[key]?.sentAt !== item.sentAt) throw dataRecoveryError();
+      }
+      if (current?.lastResult === "sending" && current.pendingDigest &&
+          current.pendingDigest.itemKeys.some(key => !state.items[key])) throw dataRecoveryError();
+    },
+  });
   return state;
 }
 
@@ -648,9 +697,12 @@ async function readMacSecret(root, config) {
 export async function saveReminderSecret(root, config, secret) {
   await assertMigrationReady(resolve(root, "data"));
   if (!cleanString(secret, 500)) throw new Error("请输入邮箱授权码或应用专用密码。");
-  if (process.platform === "win32") return storeWindowsSecret(root, secret);
-  if (process.platform === "darwin") return storeMacSecret(root, config, secret);
-  throw new Error("当前平台暂不支持安全保存邮箱凭据。");
+  if (process.platform === "win32") await storeWindowsSecret(root, secret);
+  else if (process.platform === "darwin") await storeMacSecret(root, config, secret);
+  else throw new Error("当前平台暂不支持安全保存邮箱凭据。");
+  if (await readReminderSecret(root, config) !== secret) {
+    throw Object.assign(new Error("无法核对已保存的邮箱授权码，请保留当前资料。"), { credentialChanged: true });
+  }
 }
 
 export async function inspectReminderSecret(root, config, options = {}) {
@@ -690,16 +742,26 @@ export async function readReminderSecret(root, config) {
 export async function deleteReminderSecret(root, config) {
   await assertMigrationReady(resolve(root, "data"));
   if (process.platform === "win32") {
-    await rm(reminderSecretFile(root), { force: true });
-    return;
-  }
-  if (process.platform === "darwin") {
+    const file = reminderSecretFile(root);
+    await rm(file, { force: true });
+    try {
+      if (await optionalBytes(file) === null) return;
+    } catch (error) {
+      throw Object.assign(new Error("无法确认当前授权码文件已删除。", { cause: error }), { credentialChanged: true });
+    }
+  } else if (process.platform === "darwin") {
     try {
       await runProcess(keychainHelper(root), ["delete", REMINDER_SERVICE, config.credentialRef]);
-    } catch {
-      // Deleting an already-missing key is idempotent.
+    } catch (error) {
+      if (!/Keychain operation failed:\s*-25300\b/.test(String(error?.stderr || ""))) {
+        throw new Error("钥匙串未允许删除授权码。请核对系统权限后重试。");
+      }
     }
+    if ((await inspectReminderSecret(root, config)).status === "missing") return;
+  } else {
+    throw new Error("当前平台暂不支持删除邮箱凭据。");
   }
+  throw Object.assign(new Error("无法确认授权码已删除。"), { credentialChanged: true });
 }
 
 export function reminderModuleRoot() {
