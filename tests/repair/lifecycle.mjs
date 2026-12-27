@@ -151,7 +151,7 @@ function adapters(root, settings) {
   return os;
 }
 
-async function fixture(t, { platform = "win32", count = 1, provider, fastIdle = false } = {}) {
+async function fixture(t, { platform = "win32", count = 1, provider, fastIdle = false, mailTransport } = {}) {
   const sandbox = await mkdtemp(join(tmpdir(), "canteen-lifecycle-"));
   const root = join(sandbox, "current");
   const data = join(root, "data");
@@ -171,6 +171,8 @@ async function fixture(t, { platform = "win32", count = 1, provider, fastIdle = 
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL?.startsWith(prefix)) {
+        if (mailTransport && specifier === "./reminder-mail.mjs") return next(specifier, context);
+        if (specifier === "nodemailer") return { shortCircuit: true, url: prefix + "adapters.mjs" };
         if (["node:child_process", "child_process", "node:os", "os", "./reminder-mail.mjs"].includes(specifier)) {
           return { shortCircuit: true, url: prefix + "adapters.mjs" };
         }
@@ -211,9 +213,14 @@ async function fixture(t, { platform = "win32", count = 1, provider, fastIdle = 
   for (const name of ["portable-server.mjs", "reminder-scheduler.mjs", "reminder-utils.mjs", "reminder-worker.mjs"]) {
     await copyFile(new URL("../../" + name, import.meta.url), join(root, name));
   }
+  if (mailTransport) {
+    await copyFile(new URL("../../reminder-mail.mjs", import.meta.url), join(root, "reminder-mail.mjs"));
+    os.transport = mailTransport;
+  }
   await put(join(root, "package.json"), { type: "module" });
   await writeFile(join(root, "adapters.mjs"), `
     export const fixture = {};
+    export const createTransport = () => fixture.transport;
     export const execFile = (...args) => fixture.execFile(...args);
     export const spawn = (...args) => fixture.spawn(...args);
     export const homedir = () => fixture.homedir();
@@ -879,3 +886,50 @@ test("E repeated provider queries read settings without reparsing an already ope
   assert.ok(f.os.reads.filter(file => file === f.settings).length >= 3);
   assert.equal(f.os.reads.filter(file => file === f.primary).length, 0);
 });
+
+for (const mode of ["accepted-disconnect", "accepted-timeout", "verify-failed", "explicit-rejection"]) {
+  test("R03 SMTP confirmation " + mode + " survives restart without a duplicate", async t => {
+    let fault = true, attempts = 0;
+    const accepted = [];
+    // Run the actual mail wrapper. Only the injected transport exists in this
+    // extracted copy. There are no SMTP connections, credentials or real tasks.
+    const mailTransport = {
+      async verify() {
+        if (fault && mode === "verify-failed") throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+      },
+      async sendMail(message) {
+        attempts++;
+        if (fault && mode === "explicit-rejection") {
+          throw Object.assign(new Error("Rejected"), { code: "EMESSAGE", responseCode: 550, command: "DATA" });
+        }
+        accepted.push(message.headers["Message-ID"]);
+        if (fault) throw Object.assign(new Error("lost confirmation"), {
+          code: mode === "accepted-timeout" ? "ETIMEDOUT" : "ECONNECTION", command: "CONN",
+        });
+        return { accepted: [message.to] };
+      },
+      close() {},
+    };
+    const f = await fixture(t, { provider: () => Response.json({ results: [] }), mailTransport });
+    await seedPending(f);
+    await assert.rejects(f.run());
+    const saved = await disk(f.ledger);
+    assert.deepEqual(saved.pendingDigest.itemKeys, [pendingKey]);
+    const digest = saved.pendingDigest.digestId;
+    const uncertain = mode.startsWith("accepted-");
+    assert.equal(accepted.length, uncertain ? 1 : 0);
+    fault = false;
+    await f.rerun();
+    assert.deepEqual(accepted, ["<" + digest + "@anthropology-canteen.local>"]);
+    if (uncertain) {
+      assert.equal(saved.lastResult, "sending");
+      const request = await f.restart();
+      const status = await (await request("status", "GET")).json();
+      assert.equal(status.state.uncertainDigest, digest);
+      assert.equal((await request("delivery", "POST", { digest, decision: "received" })).status, 200);
+    } else assert.equal(saved.lastResult, "send-failed");
+    await f.run();
+    assert.equal(attempts, mode === "explicit-rejection" ? 2 : 1);
+    assert.ok((await disk(f.ledger)).items[pendingKey].sentAt);
+  });
+}

@@ -95,16 +95,10 @@ function checkedScopes(subscriptions, requested, feed) {
   return { scopes, checked, complete: scopes.every((scope) => checked.has(scope.key)) };
 }
 
-function articleScopes(article) {
-  return (article.matches || [])
-    .filter((match) => ["scholar", "journal", "keyword"].includes(match.kind))
-    .map((match) => {
-      const label = match.kind === "keyword"
-        ? String(match.label || "").split(" /")[0]
-        : match.label;
-      if (match.subscriptionId) return match.kind + ":" + scopeId(match.kind, match.subscriptionId);
-      return legacyScopeKey(match.kind, label);
-    });
+function matchScope(match, names) {
+  if (match.subscriptionId) return match.kind + ":" + scopeId(match.kind, match.subscriptionId);
+  const label = match.kind === "keyword" ? String(match.label || "").split(" /")[0] : match.label;
+  return names.get(legacyScopeKey(match.kind, label));
 }
 
 function nextDueAt(config, from = new Date()) {
@@ -144,9 +138,7 @@ function matchingSourceKeys(article, scopes, names) {
   const result = new Set();
   for (const match of article.matches || []) {
     if (match.kind !== "journal" && match.kind !== "scholar") continue;
-    const key = match.subscriptionId
-      ? match.kind + ":" + scopeId(match.kind, match.subscriptionId)
-      : names.get(legacyScopeKey(match.kind, match.label));
+    const key = matchScope(match, names);
     if (key && scopes.has(key)) result.add(key);
   }
   return result;
@@ -167,17 +159,19 @@ function newFollow(scope, baseline) {
     Date.parse(scope.followedAt) > Date.parse(baseline.followedAt));
 }
 
-function pendingReminderItems(state, subscriptions) {
-  const { current, names } = indexScopes(subscriptionScopes(subscriptions));
+function pendingReminderItems(state, current, names) {
   const pending = [];
   for (const [key, entry] of Object.entries(state.items)) {
     if (entry.baseline || entry.sentAt || !entry.article) continue;
-    for (const source of matchingSourceKeys(entry.article, current, names)) {
+    // Filter the outbound copy only. The ledger keeps all historical matches.
+    const matches = (entry.article.matches || []).filter(match => {
+      const source = matchScope(match, names);
       const scope = current.get(source);
-      if (newFollow(scope, state.baselines[source]) ||
-          Date.parse(scope.followedAt) > Date.parse(entry.firstSeenAt)) continue;
-      pending.push({ key, article: entry.article });
-      break;
+      return scope && !newFollow(scope, state.baselines[source]) &&
+        !(Date.parse(scope.followedAt) > Date.parse(entry.firstSeenAt));
+    });
+    if (matches.some(match => match.kind === "scholar" || match.kind === "journal")) {
+      pending.push({ key, article: { ...entry.article, matches } });
     }
   }
   return pending.sort((a, b) => Date.parse(b.article.publishedAt) - Date.parse(a.article.publishedAt));
@@ -216,7 +210,9 @@ function reconcileCheckedState(state, feed, startedAt, { scopes, checked }) {
     const record = works.get(key) || { article, sources: new Set() };
     if (record.article !== article) record.article.matches = combineMatches(record.article.matches, article.matches);
     works.set(key, record);
-    for (const source of [...sources, ...articleScopes(article).filter(id => id.startsWith("keyword:") && checked.has(id))]) {
+    const keywords = article.matches.filter(match => match.kind === "keyword")
+      .map(match => matchScope(match, names)).filter(id => checked.has(id));
+    for (const source of [...sources, ...keywords]) {
       if (!byScope.has(source)) byScope.set(source, new Set());
       byScope.get(source).add(key);
     }
@@ -269,10 +265,7 @@ function reconcileCheckedState(state, feed, startedAt, { scopes, checked }) {
   }
   state.baselineComplete = scopes.every(scope =>
     state.baselines[scope.key]?.ready && !newFollow(scope, state.baselines[scope.key]));
-  return pendingReminderItems(state, {
-    scholar: scopes.filter(s => s.kind === "scholar").map(s => s.subscription),
-    journal: scopes.filter(s => s.kind === "journal").map(s => s.subscription),
-  });
+  return pendingReminderItems(state, current, names);
 }
 
 const operationLock = resolve(ROOT, "data", ".reminder-operation.lock");
@@ -290,9 +283,8 @@ async function withDeliveryAccess(operationLocked, callback) {
   }
 }
 
-async function deliverPending(state, config, startedAt, warnings, subscriptions) {
+async function deliverPending(state, config, startedAt, warnings, subscriptions, pending) {
   const { readLocalDataFile, readLocalSettingsFile } = await import("./portable-server.mjs");
-  const pending = pendingReminderItems(state, subscriptions);
   const selected = pending.slice(0, 50);
   const keys = selected.map(item => item.key);
   const digest = state.pendingDigest && isDeepStrictEqual(state.pendingDigest.itemKeys, keys)
@@ -336,6 +328,8 @@ async function deliverPending(state, config, startedAt, warnings, subscriptions)
       message: { ...message, messageId: "<" + digest + "@anthropology-canteen.local>" },
     });
   } catch (error) {
+    // Keep the pre-submission marker until the user verifies the inbox.
+    if (error?.deliveryUnknown) throw error;
     state.lastError = "邮件发送失败，请检查邮箱设置后重试。";
     state.lastResult = "send-failed";
     await writeReminderState(ROOT, state);
@@ -412,7 +406,7 @@ async function processReminder({ force = false, test = false, operationLocked = 
       if (coverage.complete) state.lastSuccessfulCheckAt = startedAt;
       state.nextDueAt = nextDueAt(config, new Date());
       if (pending.length && !initial) {
-        return deliverPending(state, config, startedAt, warnings, current.subscriptions);
+        return deliverPending(state, config, startedAt, warnings, current.subscriptions, pending);
       }
       // Activation is still reversible. Do not submit mail inside that transaction.
       if (!pending.length) state.pendingDigest = null;

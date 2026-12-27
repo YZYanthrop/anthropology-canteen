@@ -252,3 +252,35 @@ test("R02 a temporarily failed older source still owns late indexing after a new
   state.items[pending[0].key].sentAt = next;
   assert.deepEqual(reconcile(state, [{ ...same, matches: [scholarMatch] }], { subs, coverage: [success, j] }), []);
 });
+
+test("R02 S01 digest separates equal labels and counts each followed coauthor once", async () => {
+  const { renderDigest } = await import("../../reminder-mail.mjs");
+  const scholar = id => ({ kind: "scholar", label: "Alex Lee", subscriptionId: "openalex:A" + id });
+  const journal = id => ({ kind: "journal", label: "Review", subscriptionId: "0000-000" + id });
+  const item = (title, ...matches) => ({ title, matches, authors: ["Alex"], publishedAt: "2025-01-01" });
+  const digest = renderDigest({ items: [
+    item("First work", scholar(1)), item("Second work", scholar(2)),
+    item("Journal one", journal(1)), item("Journal two", journal(2)),
+  ] });
+  assert.match(digest.subject, /2 位学者有 4 项/);
+  assert.equal(digest.text.match(/学者：Alex Lee/g)?.length, 2);
+  assert.equal(digest.html.match(/<h2>期刊：Review/g)?.length, 2);
+  const shared = renderDigest({ items: [item("Shared work", scholar(1), scholar(2), scholar(1))] });
+  assert.match(shared.subject, /2 位学者有 1 项/);
+  assert.equal(shared.text.match(/Shared work/g)?.length, 1);
+  assert.equal(shared.html.match(/Shared work/g)?.length, 1);
+});
+
+test("R02 digest of a pending work only cites subscriptions still followed and retains ledger evidence", () => {
+  const state = established();
+  const subs = { ...subscriptions, journal: [journal], keyword: [keyword] };
+  const coverage = [success, { ...journalMatch, status: "success" }];
+  reconcile(state, [], { subs, coverage });
+  const [item] = reconcile(state, [{ ...work, matches: [scholarMatch, journalMatch, keywordMatch] }], { subs, coverage });
+  const [remaining] = reconcile(state, [], {
+    subs: { ...subs, scholar: [], keyword: [] }, coverage: coverage.slice(1),
+  });
+  assert.deepEqual(remaining.article.matches.map(m => m.subscriptionId), [journal.issn]);
+  assert.equal(state.items[item.key].article.matches.length, 3);
+  assert.equal(state.items[item.key].sentAt, "");
+});

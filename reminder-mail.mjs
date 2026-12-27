@@ -101,17 +101,23 @@ function safeLink(value) {
 }
 
 function groupItems(items) {
-  const groups = new Map();
+  const groups = new Map(), scholars = new Set();
+  const sourceKey = (match) => match.subscriptionId
+    ? match.kind + ":id:" + match.subscriptionId
+    : match.kind + ":label:" + match.label;
   for (const item of items) {
-    const scholar = item.matches?.find((match) => match.kind === "scholar")?.label;
-    const journal = item.matches?.find((match) => match.kind === "journal")?.label || item.venue || "其他来源";
-    const kind = scholar ? "scholar" : "journal";
-    const label = scholar || journal;
-    const key = `${kind}:${label}`;
+    const authors = item.matches?.filter(match => match.kind === "scholar") || [];
+    for (const author of authors) scholars.add(sourceKey(author));
+    // List one paper once, but count all followed coauthors in the subject.
+    const source = authors[0] || item.matches?.find(match => match.kind === "journal")
+      || { kind: "journal", label: item.venue || "其他来源" };
+    const { kind, label } = source;
+    const key = sourceKey(source);
     if (!groups.has(key)) groups.set(key, { kind, label, items: [] });
     groups.get(key).items.push(item);
   }
-  return [...groups.values()].sort((a, b) => (a.kind === b.kind ? a.label.localeCompare(b.label) : a.kind === "scholar" ? -1 : 1));
+  const sorted = [...groups.values()].sort((a, b) => (a.kind === b.kind ? a.label.localeCompare(b.label) : a.kind === "scholar" ? -1 : 1));
+  return { groups: sorted, scholarCount: scholars.size };
 }
 
 function renderItemText(item, detailed) {
@@ -132,8 +138,7 @@ function renderItemText(item, detailed) {
 
 export function renderDigest({ items, format = "concise", warnings = [], omitted = 0, test = false }) {
   const detailed = format === "detailed";
-  const groups = groupItems(items);
-  const scholarCount = groups.filter((group) => group.kind === "scholar").length;
+  const { groups, scholarCount } = groupItems(items);
   const title = test
     ? "[Anthropology Canteen] 邮件提醒测试"
     : `[Anthropology Canteen] ${scholarCount ? `${scholarCount} 位学者` : "关注内容"}有 ${items.length} 项新发表`;
@@ -164,8 +169,10 @@ export function renderDigest({ items, format = "concise", warnings = [], omitted
 export async function sendMail({ root, config, password, message }) {
   const nodemailer = await loadNodemailer(root);
   const transport = nodemailer.createTransport(smtpConfig(config, password));
+  let submitting = false;
   try {
     await transport.verify();
+    submitting = true;
     return await transport.sendMail({
       from: config.sender,
       to: config.recipient,
@@ -175,6 +182,15 @@ export async function sendMail({ root, config, password, message }) {
       headers: message.messageId ? { "Message-ID": message.messageId } : undefined,
     });
   } catch (error) {
+    // A timeout or disconnect while awaiting the final SMTP reply does not
+    // establish rejection. The server may have accepted the message already.
+    const refused = ["EAUTH", "EENVELOPE", "EDNS", "ETLS", "EREQUIRETLS"].includes(error?.code) ||
+      (error?.command === "DATA" && error.responseCode >= 400 && error.responseCode < 600);
+    if (submitting && !refused) {
+      throw Object.assign(new Error("无法确认邮件是否送达，请先核对收件箱和垃圾邮件。"), {
+        deliveryUnknown: true,
+      });
+    }
     const raw = String(error?.message || error || "SMTP 发信失败");
     const safe = password ? raw.replaceAll(password, "[已隐藏]") : raw;
     throw new Error(safe.slice(0, 600));
