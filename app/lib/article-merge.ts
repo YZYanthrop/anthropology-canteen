@@ -1,4 +1,5 @@
 import {
+  effectivePublicationPrecision,
   morePrecisePublicationDate,
   normalizePublicationDate,
   type PublicationDate,
@@ -191,4 +192,14 @@ export async function consolidateArticles(groups: Article[][]) {
     }
   }
   return { articles: [...merged.values()], dateConflict };
+}
+
+export function articlePublication(article: Article) {
+  return {
+    publishedAt: article.publishedAt,
+    publishedPrecision: effectivePublicationPrecision(
+      article.publishedAt,
+      article.publishedPrecision,
+    ),
+  };
 }

@@ -2,12 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { articleDoi, consolidateArticles, type Article, type ArticleAuthor, type Match } from "../../lib/article-merge";
 import { journalId } from "../../lib/journal";
 import {
-  createFeedReader, DeferredProvider, type FeedProvider, type FeedReader,
+  createFeedReader, DeferredProvider, runTasks, type FeedProvider, type FeedReader,
 } from "../../lib/feed-requests";
-import {
-  searchScholars,
-  type ScholarCandidate,
-} from "../../lib/scholar-search";
+import type { Journal, KeywordGroup, Scholar, Subscriptions } from "../../lib/local-data";
+import { canonicalKeywordRoot, keywordVariants, keywordGroupLabel, matchesKeyword } from "../../lib/keywords";
+import { cleanOrcid } from "../../lib/scholar-identity";
 import {
   comparePublicationDates,
   normalizePublicationDate,
@@ -16,42 +15,6 @@ import {
 } from "../../lib/publication-date";
 
 export const dynamic = "force-dynamic";
-
-type Journal = { label: string; issn: string; followedAt?: string };
-type KeywordGroup = { root: string; variants: string[] };
-type Scholar = {
-  subscriptionId: string;
-  label: string;
-  aliases?: string[];
-  openAlexIds: string[];
-  semanticScholarIds?: string[];
-  quarantinedOpenAlexIds?: string[];
-  quarantinedSemanticScholarIds?: string[];
-  identityNeedsReview?: boolean;
-  institution: string;
-  institutions?: string[];
-  profileUrl?: string;
-  profileUrls?: string[];
-  institutionalProfileUrl?: string;
-  institutionalProfileVerifiedAt?: string;
-  institutionalEvidence?: string[];
-  orcid?: string;
-  worksCount?: number;
-  researchAreas?: string[];
-  verifiedWorkDois?: string[];
-  sources?: string[];
-  trackingStatus?: "verified" | "limited";
-  followedAt?: string;
-  identityCheckedAt?: string;
-  mergedRecordCount?: number;
-  mergeConfidence?: "verified" | "high" | "unconfirmed";
-  mergeEvidence?: string[];
-};
-type Subscriptions = {
-  journal: Journal[];
-  scholar: Scholar[];
-  keyword: KeywordGroup[];
-};
 
 type OpenAlexWork = {
   id?: string;
@@ -162,37 +125,6 @@ function cleanTimestamp(value: unknown) {
     : new Date().toISOString();
 }
 
-function canonicalKeywordRoot(input: string) {
-  const value = clean(input, 80).toLowerCase().replace(/\s+/g, " ");
-  if (!/^[a-z]+$/.test(value)) return value;
-  if (value.endsWith("ically") && value.length > 7) return value.slice(0, -4);
-  if (value.endsWith("ical") && value.length > 6) return value.slice(0, -2);
-  if (value.endsWith("ies") && value.length > 4) {
-    return `${value.slice(0, -3)}y`;
-  }
-  if (value.endsWith("ics") && value.length > 5) return value.slice(0, -1);
-  if (value.endsWith("s") && value.length > 4 && !value.endsWith("ss")) {
-    return value.slice(0, -1);
-  }
-  return value;
-}
-
-function generatedKeywordVariants(root: string) {
-  if (!/^[a-z]+$/.test(root)) return [root];
-  if (root.endsWith("ic")) {
-    return [root, `${root}s`, `${root}al`, `${root}ally`];
-  }
-  if (root.endsWith("y") && root.length > 3) {
-    const stem = root.slice(0, -1);
-    return [root, `${stem}ies`, `${stem}ical`, `${stem}ically`];
-  }
-  if (root.endsWith("e") && root.length > 3) {
-    const stem = root.slice(0, -1);
-    return [root, `${root}s`, `${root}d`, `${stem}ing`, `${root}ful`];
-  }
-  return [root, `${root}s`, `${root}ed`, `${root}ing`, `${root}al`];
-}
-
 function validateKeywordGroup(value: unknown): KeywordGroup | null {
   const candidate =
     typeof value === "string"
@@ -209,13 +141,9 @@ function validateKeywordGroup(value: unknown): KeywordGroup | null {
   return {
     root,
     variants: [
-      ...new Set([root, ...variants, ...generatedKeywordVariants(root)]),
+      ...new Set([root, ...variants, ...keywordVariants(root)]),
     ],
   };
-}
-
-function keywordGroupLabel(group: KeywordGroup) {
-  return group.variants.join(" / ");
 }
 
 function openAlexId(value: unknown) {
@@ -228,10 +156,7 @@ function semanticScholarId(value: unknown) {
 }
 
 function orcidId(value: unknown) {
-  const id = clean(value, 160)
-    .replace(/^https?:\/\/orcid\.org\//i, "")
-    .toUpperCase();
-  return /^\d{4}-\d{4}-\d{4}-[\dX]{4}$/.test(id) ? id : "";
+  return cleanOrcid(clean(value, 160));
 }
 
 function scholarSubscriptionId(value: Partial<Scholar>, label: string) {
@@ -442,39 +367,6 @@ function normalizeText(value: unknown = "") {
     .replace(/&#x2013;/gi, "–")
     .replace(/&#x2014;/gi, "—")
     .replace(/\s+/g, " ")
-    .trim();
-}
-
-function normalizedPersonName(value: unknown) {
-  return normalizeText(value)
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .toLowerCase()
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .sort()
-    .join(" ");
-}
-
-function distinctivePersonName(value: unknown) {
-  const tokens = normalizedPersonName(value).split(/\s+/).filter(Boolean);
-  const hasCompoundSurname =
-    /[\p{L}]{2,}[-‐‑‒–—][\p{L}]{4,}/u.test(normalizeText(value));
-  return (
-    tokens.length >= 2 &&
-    tokens.join("").length >= 10 &&
-    (tokens.some((token) => token.length >= 8) || hasCompoundSurname)
-  );
-}
-
-function normalizedEvidenceText(value: unknown) {
-  return normalizeText(value)
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .toLowerCase()
     .trim();
 }
 
@@ -861,443 +753,12 @@ async function fetchScholarWorks(
   return { ...result, items };
 }
 
-async function runTasks<T>(
-  tasks: Array<() => Promise<T>>,
-  concurrency = 4,
-) {
-  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
-  let cursor = 0;
-  async function worker() {
-    while (cursor < tasks.length) {
-      const index = cursor;
-      cursor += 1;
-      try {
-        results[index] = {
-          status: "fulfilled",
-          value: await tasks[index](),
-        };
-      } catch (reason) {
-        results[index] = { status: "rejected", reason };
-      }
-    }
-  }
-  await Promise.all(
-    Array.from(
-      { length: Math.min(concurrency, Math.max(tasks.length, 1)) },
-      () => worker(),
-    ),
-  );
-  return results;
-}
-
-function stringOverlap(left: string[] = [], right: string[] = []) {
-  const values = new Set(left.filter(Boolean));
-  return right.some((item) => item && values.has(item));
-}
-
-function evidenceListOverlap(left: string[] = [], right: string[] = []) {
-  const leftValues = left.map(normalizedEvidenceText).filter(Boolean);
-  const rightValues = right.map(normalizedEvidenceText).filter(Boolean);
-  return leftValues.some((leftValue) =>
-    rightValues.some((rightValue) => {
-      const shorter =
-        leftValue.length <= rightValue.length ? leftValue : rightValue;
-      const longer =
-        leftValue.length > rightValue.length ? leftValue : rightValue;
-      return (
-        leftValue === rightValue ||
-        (shorter.length >= 8 && longer.includes(shorter))
-      );
-    }),
-  );
-}
-
-function candidateMatchesScholar(
-  candidate: ScholarCandidate,
-  scholar: Scholar,
-) {
-  if (
-    candidate.orcid &&
-    scholar.orcid &&
-    candidate.orcid !== scholar.orcid
-  ) {
-    return false;
-  }
-  if (candidate.orcid && candidate.orcid === scholar.orcid) return true;
-  if (stringOverlap(candidate.openAlexIds, scholar.openAlexIds)) return true;
-  if (
-    stringOverlap(
-      candidate.semanticScholarIds,
-      scholar.semanticScholarIds || [],
-    )
-  ) {
-    return true;
-  }
-  if (
-    stringOverlap(
-      candidate.verifiedWorkDois,
-      scholar.verifiedWorkDois || [],
-    )
-  ) {
-    return true;
-  }
-  if (
-    normalizedPersonName(candidate.label) !==
-      normalizedPersonName(scholar.label) ||
-    !distinctivePersonName(scholar.label)
-  ) {
-    return false;
-  }
-  return (
-    evidenceListOverlap(
-      candidate.institutions,
-      scholar.institutions || [scholar.institution],
-    ) ||
-    evidenceListOverlap(
-      candidate.researchAreas,
-      scholar.researchAreas || [],
-    )
-  );
-}
-
-function earliestTimestamp(left?: string, right?: string) {
-  const values = [left, right]
-    .filter((value): value is string => Boolean(value))
-    .filter((value) => Number.isFinite(Date.parse(value)));
-  return values.sort(
-    (a, b) => Date.parse(a) - Date.parse(b),
-  )[0] || new Date().toISOString();
-}
-
-function latestTimestamp(left?: string, right?: string) {
-  return [left, right]
-    .filter((value): value is string => Boolean(value))
-    .filter((value) => Number.isFinite(Date.parse(value)))
-    .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
-}
-
-function scholarFromCandidate(
-  scholar: Scholar,
-  candidate: ScholarCandidate,
-): Scholar {
-  const openAlexIds = [
-    ...new Set([...scholar.openAlexIds, ...candidate.openAlexIds]),
-  ];
-  const semanticScholarIds = [
-    ...new Set([
-      ...(scholar.semanticScholarIds || []),
-      ...candidate.semanticScholarIds,
-    ]),
-  ];
-  const orcid = scholar.orcid || candidate.orcid;
-  const institutions = [
-    ...new Set([
-      scholar.institution,
-      ...(scholar.institutions || []),
-      ...candidate.institutions,
-    ].filter(Boolean)),
-  ];
-  const subscriptionId =
-    (orcid && `orcid:${orcid}`) ||
-    (openAlexIds[0] && `openalex:${openAlexIds[0]}`) ||
-    (semanticScholarIds[0] &&
-      `semantic:${semanticScholarIds[0]}`) ||
-    scholar.subscriptionId;
-  return {
-    ...scholar,
-    subscriptionId,
-    label: candidate.label || scholar.label,
-    aliases: [
-      ...new Set([
-        ...(scholar.aliases || []),
-        scholar.label,
-        ...candidate.aliases,
-      ].filter(
-        (name) =>
-          name &&
-          normalizedPersonName(name) !==
-            normalizedPersonName(candidate.label),
-      )),
-    ],
-    openAlexIds,
-    semanticScholarIds,
-    institution:
-      candidate.institution !== "未收录单位"
-        ? candidate.institution
-        : scholar.institution,
-    institutions,
-    profileUrl: candidate.profileUrl || scholar.profileUrl,
-    profileUrls: [
-      ...new Set([
-        ...(scholar.profileUrls || []),
-        ...candidate.profileUrls,
-      ]),
-    ],
-    institutionalProfileUrl:
-      candidate.institutionalProfileUrl ||
-      scholar.institutionalProfileUrl,
-    institutionalProfileVerifiedAt:
-      candidate.institutionalProfileVerifiedAt ||
-      scholar.institutionalProfileVerifiedAt,
-    institutionalEvidence: [
-      ...new Set([
-        ...(scholar.institutionalEvidence || []),
-        ...candidate.institutionalEvidence,
-      ]),
-    ],
-    orcid,
-    worksCount: Math.max(
-      scholar.worksCount || 0,
-      candidate.worksCount || 0,
-    ) || undefined,
-    researchAreas: [
-      ...new Set([
-        ...(scholar.researchAreas || []),
-        ...candidate.researchAreas,
-      ]),
-    ].slice(0, 12),
-    verifiedWorkDois: [
-      ...new Set([
-        ...(scholar.verifiedWorkDois || []),
-        ...candidate.verifiedWorkDois,
-      ]),
-    ].slice(0, 120),
-    sources: [
-      ...new Set([...(scholar.sources || []), ...candidate.sources]),
-    ],
-    trackingStatus:
-      openAlexIds.length || semanticScholarIds.length || orcid
-        ? "verified"
-        : "limited",
-    followedAt: scholar.followedAt,
-    identityCheckedAt: new Date().toISOString(),
-    mergedRecordCount: Math.max(
-      scholar.mergedRecordCount || 1,
-      candidate.mergedRecordCount,
-    ),
-    mergeConfidence: candidate.mergeConfidence,
-    mergeEvidence: [
-      ...new Set([
-        ...(scholar.mergeEvidence || []),
-        ...candidate.mergeEvidence,
-      ]),
-    ],
-  };
-}
-
-// Kept only for reading legacy subscription evidence during migration.
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-async function resolveScholar(scholar: Scholar): Promise<Scholar> {
-  const checkedAt = Date.parse(scholar.identityCheckedAt || "");
-  if (
-    Number.isFinite(checkedAt) &&
-    Date.now() - checkedAt < 7 * 24 * 60 * 60 * 1000
-  ) {
-    return scholar;
-  }
-  const search = await searchScholars({
-    query: scholar.label,
-    mode: "name",
-    institution: scholar.institution,
-    topic: scholar.researchAreas?.[0] || "",
-  });
-  const candidate = search.results.find((item) =>
-    candidateMatchesScholar(item, scholar),
-  );
-  return candidate ? scholarFromCandidate(scholar, candidate) : scholar;
-}
-
-function sameResolvedScholar(left: Scholar, right: Scholar) {
-  if (left.orcid && right.orcid && left.orcid !== right.orcid) return false;
-  if (left.orcid && left.orcid === right.orcid) return true;
-  if (stringOverlap(left.openAlexIds, right.openAlexIds)) return true;
-  if (
-    stringOverlap(
-      left.semanticScholarIds || [],
-      right.semanticScholarIds || [],
-    )
-  ) {
-    return true;
-  }
-  if (
-    stringOverlap(
-      left.verifiedWorkDois || [],
-      right.verifiedWorkDois || [],
-    )
-  ) {
-    return true;
-  }
-  return (
-    normalizedPersonName(left.label) ===
-      normalizedPersonName(right.label) &&
-    distinctivePersonName(left.label) &&
-    (evidenceListOverlap(
-      left.institutions || [left.institution],
-      right.institutions || [right.institution],
-    ) ||
-      evidenceListOverlap(
-        left.researchAreas || [],
-        right.researchAreas || [],
-      ))
-  );
-}
-
-function mergeResolvedScholar(left: Scholar, right: Scholar): Scholar {
-  const openAlexIds = [...new Set([
-    ...left.openAlexIds,
-    ...right.openAlexIds,
-  ])];
-  const semanticScholarIds = [...new Set([
-    ...(left.semanticScholarIds || []),
-    ...(right.semanticScholarIds || []),
-  ])];
-  const orcid = left.orcid || right.orcid;
-  const institutions = [...new Set([
-    left.institution,
-    ...(left.institutions || []),
-    right.institution,
-    ...(right.institutions || []),
-  ].filter(Boolean))];
-  return {
-    ...left,
-    subscriptionId:
-      (orcid && `orcid:${orcid}`) ||
-      (openAlexIds[0] && `openalex:${openAlexIds[0]}`) ||
-      (semanticScholarIds[0] &&
-        `semantic:${semanticScholarIds[0]}`) ||
-      left.subscriptionId,
-    aliases: [...new Set([
-      ...(left.aliases || []),
-      right.label,
-      ...(right.aliases || []),
-    ])],
-    openAlexIds,
-    semanticScholarIds,
-    institution:
-      left.institution !== "单位待确认"
-        ? left.institution
-        : right.institution,
-    institutions,
-    profileUrl: left.profileUrl || right.profileUrl,
-    profileUrls: [...new Set([
-      ...(left.profileUrls || []),
-      ...(right.profileUrls || []),
-    ])],
-    institutionalProfileUrl:
-      left.institutionalProfileUrl ||
-      right.institutionalProfileUrl,
-    institutionalProfileVerifiedAt:
-      left.institutionalProfileVerifiedAt ||
-      right.institutionalProfileVerifiedAt,
-    institutionalEvidence: [...new Set([
-      ...(left.institutionalEvidence || []),
-      ...(right.institutionalEvidence || []),
-    ])],
-    orcid,
-    worksCount: Math.max(left.worksCount || 0, right.worksCount || 0) ||
-      undefined,
-    researchAreas: [...new Set([
-      ...(left.researchAreas || []),
-      ...(right.researchAreas || []),
-    ])].slice(0, 12),
-    verifiedWorkDois: [...new Set([
-      ...(left.verifiedWorkDois || []),
-      ...(right.verifiedWorkDois || []),
-    ])].slice(0, 120),
-    sources: [...new Set([
-      ...(left.sources || []),
-      ...(right.sources || []),
-    ])],
-    trackingStatus:
-      openAlexIds.length || semanticScholarIds.length || orcid
-        ? "verified"
-        : "limited",
-    followedAt: earliestTimestamp(left.followedAt, right.followedAt),
-    identityCheckedAt: latestTimestamp(
-      left.identityCheckedAt,
-      right.identityCheckedAt,
-    ),
-    mergedRecordCount: Math.max(
-      left.mergedRecordCount || 1,
-      right.mergedRecordCount || 1,
-    ),
-    mergeConfidence:
-      left.mergeConfidence === "verified" ||
-      right.mergeConfidence === "verified"
-        ? "verified"
-        : "high",
-    mergeEvidence: [...new Set([
-      ...(left.mergeEvidence || []),
-      ...(right.mergeEvidence || []),
-    ])],
-  };
-}
-
-// Kept only for reading legacy subscription evidence during migration.
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-function mergeResolvedScholars(scholars: Scholar[]) {
-  const merged: Scholar[] = [];
-  for (const scholar of scholars) {
-    const index = merged.findIndex((item) =>
-      sameResolvedScholar(item, scholar),
-    );
-    if (index < 0) merged.push(scholar);
-    else merged[index] = mergeResolvedScholar(merged[index], scholar);
-  }
-  return merged;
-}
-
 function worksUrl(filters: string[], perPage: number) {
   const url = new URL("https://api.openalex.org/works");
   url.searchParams.set("filter", filters.join(","));
   url.searchParams.set("per-page", String(perPage));
   url.searchParams.set("sort", "publication_date:desc");
   return url;
-}
-
-function escapeRegExp(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function keywordVariantSource(keyword: string) {
-  const value = keyword.trim().toLowerCase();
-  if (!value) return "";
-  if (!/^[a-z]+$/i.test(value)) return escapeRegExp(value);
-
-  let base = value;
-  if (base.endsWith("ies") && base.length > 4) {
-    base = `${base.slice(0, -3)}y`;
-  } else if (
-    base.endsWith("s") &&
-    base.length > 4 &&
-    !base.endsWith("ss")
-  ) {
-    base = base.slice(0, -1);
-  }
-
-  if (base.endsWith("y") && base.length > 3) {
-    const stem = escapeRegExp(base.slice(0, -1));
-    return `${stem}(?:y|ies|ical|ically|ist|ists)`;
-  }
-  if (base.endsWith("e") && base.length > 3) {
-    const escaped = escapeRegExp(base);
-    const withoutE = escapeRegExp(base.slice(0, -1));
-    return `(?:${escaped}(?:s|d|r|rs|ful|fully|less|lessly)?|${withoutE}ing)`;
-  }
-  return `${escapeRegExp(base)}(?:s|es|ed|ing|er|ers|al|ally|ic|ical|ically)?`;
-}
-
-function keywordMatches(text: string, keyword: string) {
-  const source = keywordVariantSource(keyword);
-  if (!source) return false;
-  try {
-    return new RegExp(
-      `(?<!\\p{L})(?:${source})(?!\\p{L})`,
-      "iu",
-    ).test(text);
-  } catch {
-    return text.toLowerCase().includes(keyword.toLowerCase());
-  }
 }
 
 function annotateAndSort(
@@ -1318,7 +779,7 @@ function annotateAndSort(
         const label = keywordGroupLabel(keyword);
         if (
           keyword.variants.some((variant) =>
-            keywordMatches(searchable, variant),
+            matchesKeyword(searchable, variant),
           ) &&
           !matches.some(
             (match) => match.kind === "keyword" && match.subscriptionId === keyword.root,

@@ -60,3 +60,44 @@ export function compareScholars(left: Identifiers, right: Identifiers) {
   if (key && key === manual(right)) return "same";
   return "candidate";
 }
+
+export function scholarIdentityKey(value: Identifiers & { label?: string; institution?: string }) {
+  const orcid = cleanOrcid(value.orcid || value.externalIds?.orcid);
+  const openAlex =
+    value.openAlexIds?.map((id) => cleanExternalId(id, /^A\d+$/)).find(Boolean) ||
+    cleanExternalId(value.externalIds?.openAlex, /^A\d+$/) ||
+    "";
+  const semantic =
+    value.semanticScholarIds?.find(Boolean) ||
+    value.externalIds?.semanticScholar ||
+    "";
+  return (
+    value.subscriptionId ||
+    value.candidateId ||
+    (orcid && `orcid:${orcid}`) ||
+    (openAlex && `openalex:${openAlex}`) ||
+    (semantic && `semantic:${semantic}`) ||
+    `limited:${(value.label || "").toLowerCase()}:${(
+      value.institution || ""
+    ).toLowerCase()}`
+  );
+}
+
+export function formatScholarDisplayName(value: string) {
+  const source = value.replace(/\s+/g, " ").trim();
+  if (!source || /\p{Script=Han}/u.test(source)) return source;
+  const letters = source.replace(/[^A-Za-z]/g, "");
+  if (
+    letters &&
+    letters !== letters.toLowerCase() &&
+    letters !== letters.toUpperCase()
+  ) {
+    return source;
+  }
+  return source
+    .toLowerCase()
+    .replace(/(^|[\s\-‐‑‒–—'’])([a-z])/g, (_match, separator, letter) =>
+      `${separator}${letter.toUpperCase()}`,
+    )
+    .replace(/\b([A-Z])\b(?!\.)/g, "$1.");
+}

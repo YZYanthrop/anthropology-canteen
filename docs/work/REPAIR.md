@@ -27,5 +27,5 @@
 | Q01 | P2 | E | 规模性能 | 重复全量提交 | perf scale/cap | 同覆盖对照，34.61 MiB 场景可保存单项 | 正在修复 | local-writes.ts、portable-server.mjs 只传变化记录和修订回执，browser | a62faa6 | r1 有 1 个关联失败用例，大于 32 MiB 档案单项请求小于 64 KiB，E 继续量测 |
 | Q02 | P2 | F | 长摘要 | 裁切后报完整 | core translate | 11 段、长句、部分失败 | 尚未开始 | 待实施 | — | r1 有 2 个关联失败用例，待复验 |
 | Q03 | P2 | F | 导航及提醒入口 | 长列表及首次失败无入口 | edge small/noStatus | 键盘、窄屏、失败重试 | 尚未开始 | 待实施 | — | r1 有 2 个关联失败用例，待复验 |
-| Q04 | P2 | B1 | 真实链路和 CI | 模拟绕开业务 | 审计测试矩阵 | 浏览器真实更新到磁盘，CI 本地校验 | 已通过本地验证 | B0 起真实页面到重启链路，.github/workflows/ci.yml、package.json、tests/repair/browser.mjs、engineering.mjs 和 README.md。CI 加入类型、界面和真实链路 | 待回填 | r1 有 1 个关联失败用例，本地命令与覆盖检查通过，B1 完整套件尚有 Q02、Q03 红测，云端未运行 |
-| Q05 | P3 | B1 | 发行说明 | 旧文件名和验收状态 | 现场六附件 | 文档及示例与 r1 一致 | 已通过本地验证 | README.md 链接 r1 交接、矩阵，注明修订前说明。engineering.mjs 比对清单 | 待回填 | r1 有 1 个关联失败用例，三套文件名、校验命令与摘要附件匹配，未改历史记录 |
+| Q04 | P2 | B1 | 真实链路和 CI | 模拟绕开业务 | 审计测试矩阵 | 浏览器真实更新到磁盘，CI 本地校验 | 已通过本地验证 | B0 起真实页面到重启链路，.github/workflows/ci.yml、package.json、tests/repair/browser.mjs、engineering.mjs 和 README.md。CI 加入类型、界面和真实链路 | c645834 | r1 有 1 个关联失败用例，本地命令与覆盖检查通过，B1 完整套件尚有 Q02、Q03 红测，云端未运行 |
+| Q05 | P3 | B1 | 发行说明 | 旧文件名和验收状态 | 现场六附件 | 文档及示例与 r1 一致 | 已通过本地验证 | README.md 链接 r1 交接、矩阵，注明修订前说明。engineering.mjs 比对清单 | c645834 | r1 有 1 个关联失败用例，三套文件名、校验命令与摘要附件匹配，未改历史记录 |

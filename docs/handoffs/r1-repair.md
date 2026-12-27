@@ -64,3 +64,13 @@ A5 提交 4f3be85。保留原有 pnpm test 和全部断言，普通 Windows CI �
 lint、build、Node 186、UI 46、类型检查通过。首次完整 pnpm test:repair 共 303 项，299 通过，仍有 Q02 两项（11 句、长双语句）与 Q03 两项（提醒读取失败、窄屏）失败，退出非零。如实保留在 CI，F 修复后重跑。D01 的 6 档 Edge 更新、磁盘、再次读取和全新服务会话通过。额外 noUnusedLocals 仅报更新接口两个未调用的学者解析入口，交 C。
 
 下一包 C。
+
+## C 共享存储、请求与身份规则
+
+B1 提交 c645834。以 B1 完整套件中的已通过场景和原界面行为为对照。保留原架构中的 Node 独立运行边界，没有让便携服务依赖开发源码。新增 local-data、local-snapshot、portable-api、keywords、article-associations，归并 Article、Match、作者和关注模型。页面不再自己解析磁盘返回值、组织迁移记录和发起底层更新 POST。页面和接口共用词根、变体和边界。保留输入端长度约束与旧键兼容路径。
+
+额外严格检查先确认 resolveScholar 和 mergeResolvedScholars 在更新路径中没有调用方，再清除整条旧候选、共同论文与弱关联自动合并路径。身份键只作查找，可靠性继续由 compareScholars 核对。请求执行器移至 feed-requests，保持失败时位置和并发限制。新增共享规则三项直接回归，继续以真实业务为最终对照。
+
+lint、build、Node 186、UI 49、类型检查及额外 noUnusedLocals 通过。browser、coverage、academic、identity、aggregation、journals、recovery 中 D01–03、D05、D08、S01–04、R01、A4 共 158 项通过。没有改变 B1 已记录的 F 待修范围。
+
+下一包 D。

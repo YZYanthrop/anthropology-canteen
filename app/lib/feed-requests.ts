@@ -160,3 +160,33 @@ export function createFeedReader(force: boolean, userAgent: string) {
 }
 
 export type FeedReader = ReturnType<typeof createFeedReader>;
+
+// Keep each result at its input index, including rejected and deferred requests.
+export async function runTasks<T>(
+  tasks: Array<() => Promise<T>>,
+  concurrency = 4,
+) {
+  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < tasks.length) {
+      const index = cursor;
+      cursor += 1;
+      try {
+        results[index] = {
+          status: "fulfilled",
+          value: await tasks[index](),
+        };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  }
+  await Promise.all(
+    Array.from(
+      { length: Math.min(concurrency, Math.max(tasks.length, 1)) },
+      () => worker(),
+    ),
+  );
+  return results;
+}
