@@ -62,7 +62,7 @@ export async function submitWrite(write: LocalWrite, headers: HeadersInit) {
   });
   if (response.status === 409) {
     const error = await response.json().catch(() => null);
-    if (error?.code === "STALE_FEED" && "feed" in write.patch) return "stale";
+    if (error?.code === "STALE_FEED" && "feed" in write.patch) return "stale" as const;
     if (error?.code === "DATA_CONFLICT") {
       throw new SaveError("同一项资料有其他修改，请核对最新内容。", true);
     }
@@ -79,4 +79,36 @@ export async function submitWrite(write: LocalWrite, headers: HeadersInit) {
     throw new SaveError("未收到有效的本地保存确认。");
   }
   return { revision: saved.revision as number, feedToken: response.headers.get("x-canteen-feed") };
+}
+
+// Only batch edits to different articles that accumulated during an earlier
+// save. A repeated ID is a barrier (save/undo, new read status, etc.).
+export function pendingBatch(entries: readonly { write: LocalWrite }[]) {
+  const first = entries[0].write;
+  const single = { write: first, count: 1 };
+  if (entries.length < 2) return single;
+  const ids = new Set<string>();
+  const write: LocalWrite = { delta: true, base: { revision: first.base.revision }, patch: {} };
+  let size = 0, count = 0;
+  for (const { write: item } of entries) {
+    if (count === 16 || item.uncertain || item.base.revision !== first.base.revision ||
+        !item.patch.states || Object.keys(item.patch).some(key => key !== "states" && key !== "articleArchive")) break;
+    const keys = new Set([item.base.states, item.patch.states, item.base.articleArchive, item.patch.articleArchive]
+      .flatMap(map => Object.keys(map || {})));
+    if (!keys.size || [...keys].some(key => ids.has(key))) break;
+    size += JSON.stringify(item).length;
+    if (size > 256 * 1024) break;
+    keys.forEach(id => ids.add(id));
+    for (const field of ["states", "articleArchive"]) {
+      if (!(field in item.patch)) continue;
+      for (const side of ["base", "patch"] as const) {
+        write[side][field] = {
+          ...(write[side][field] as object),
+          ...(item[side][field] as object),
+        };
+      }
+    }
+    count++;
+  }
+  return count < 2 ? single : { write, count };
 }

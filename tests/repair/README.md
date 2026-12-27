@@ -21,4 +21,6 @@ pnpm test:repair
 | ledger、lifecycle | 真实账本与配置流程，替换任务命令、凭据服务及邮件传输。无法证明真实调度或投递 |
 | engineering | 比对 CI、命令与 r1 发行清单。下载包的原始记录见[发行交接](../../docs/handoffs/v1.3.4-r1-release.md) |
 
+大名单和长期保存测量单独运行，见[性能对照](../../docs/handoffs/r1-repair-performance.md)。
+
 例如可用 `node --test --test-name-pattern=D08 tests/repair/browser.mjs` 单独定位旧浏览器迁移问题。完整验收仍需运行全部用例。通用夹具复用[只读审计环境](../../docs/audits/r1-2026-12-19/repro/audit-base.mjs)，在忽略的 outputs/offline-* 内建立新的抽取副本。故障排查时先核对用例和临时目录，再检查对应数据文件。请勿把这些输出放进仓库或便携包。

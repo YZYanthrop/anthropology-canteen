@@ -281,3 +281,31 @@ test("S02 compatible linked profiles are checked with bounded request concurrenc
   assert.deepEqual(result.candidate.semanticScholarIds, ids);
   assert.ok(peak > 0 && peak <= 3);
 });
+
+test("E scholar queries coalesce, bound cached lookups and evict old results", async (t) => {
+  const { api, calls } = await scenario(t, () => ({ data: [{ authorId: "42", name }] }));
+  const search = i => api.searchScholars({ query: "Researcher " + i });
+  await Promise.all([search(0), search(0)]);
+  const firstCalls = calls.length;
+  assert.ok(firstCalls);
+  await search(0);
+  assert.equal(calls.length, firstCalls);
+  for (let i = 1; i <= 530; i++) await search(i);
+  const before = calls.length;
+  assert.ok(before >= 531);
+  await search(530);
+  assert.equal(calls.length, before);
+  await search(0);
+  assert.ok(calls.length > before, "the earliest lookup cannot remain cached indefinitely");
+});
+
+test("E switching Semantic credentials must not reuse another configuration's responses", async (t) => {
+  const { api, calls } = await scenario(t, () => ({ data: [{ authorId: "42", name }] }));
+  process.env.SEMANTIC_SCHOLAR_API_KEY = "first-synthetic-token";
+  await api.searchScholars({ query: name });
+  const count = calls.filter(u => u.hostname === "api.semanticscholar.org").length;
+  assert.ok(count);
+  process.env.SEMANTIC_SCHOLAR_API_KEY = "second-synthetic-token";
+  await api.searchScholars({ query: name });
+  assert.ok(calls.filter(u => u.hostname === "api.semanticscholar.org").length > count);
+});

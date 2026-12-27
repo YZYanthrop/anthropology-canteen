@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { SaveError, SessionExpired, submitWrite, type LocalWrite } from "./local-writes";
+import { SaveError, SessionExpired, pendingBatch, submitWrite, type LocalWrite } from "./local-writes";
 
 type Entry = { write: LocalWrite; confirmed?: () => void };
 type SaveState = "idle" | "saving" | "saved" | SaveError;
@@ -46,8 +46,24 @@ export function useLocalWrites(
         if ("feed" in entry.write.patch && feedToken.current) {
           entry.write.base.feedToken = feedToken.current;
         }
-        const result = await submitWrite(entry.write, await headers());
-        pending.current.shift();
+        const { write, count } = pendingBatch(pending.current);
+        const session = await headers();
+        let result;
+        let completed = count;
+        try {
+          result = await submitWrite(write, session);
+        } catch (error) {
+          if (write.uncertain || !(error instanceof SaveError)) {
+            // Lost ACK: every edit in this group could have been committed.
+            for (const item of pending.current.slice(0, count)) item.write.uncertain = true;
+          }
+          if (count === 1 || !(error instanceof SaveError && error.conflict)) throw error;
+          // The transaction was rejected. Locate the conflict in original
+          // order so discarding one operation cannot discard its neighbours.
+          completed = 1;
+          result = await submitWrite(entry.write, session);
+        }
+        const saved = pending.current.splice(0, completed);
         if (result === "stale") {
           // A newer check or list won. Leave it in place and continue with
           // unrelated edits. The user can refresh this view from disk.
@@ -55,7 +71,7 @@ export function useLocalWrites(
         } else {
           if ("feed" in entry.write.patch) feedToken.current = result.feedToken;
           acknowledge(result.revision);
-          entry.confirmed?.();
+          for (const item of saved) item.confirmed?.();
         }
       }
       setState("saved");

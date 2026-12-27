@@ -319,7 +319,7 @@ export async function writeJsonAtomic(file, value, options = {}) {
     } catch (error) {
       throw dataRecoveryError(error);
     }
-    const bytes = JSON.stringify(value, null, 2) + "\n";
+    const bytes = JSON.stringify(value, null, options.compact ? 0 : 2) + "\n";
     // Publish the backup atomically too: a short write must leave both files intact.
     if (original !== null) await durableBytes(backup, original, false, saved);
     await durableBytes(file, bytes, false, original);

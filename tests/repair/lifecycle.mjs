@@ -28,6 +28,8 @@ function adapters(root, settings) {
     keychainReads: 0, keychainStatus: 'missing', macCalls: [],
     deliveries: [], receipts: [], failReceipt: false, rejected: false, accept: false,
     homedir: () => root,
+    reads: [],
+    readFile(file, ...args) { os.reads.push(file); return readFile(file, ...args); },
     async rename(source, destination) {
       if (os.failSettings && destination === settings) {
         os.failSettings = false;
@@ -149,7 +151,7 @@ function adapters(root, settings) {
   return os;
 }
 
-async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
+async function fixture(t, { platform = "win32", count = 1, provider, fastIdle = false } = {}) {
   const sandbox = await mkdtemp(join(tmpdir(), "canteen-lifecycle-"));
   const root = join(sandbox, "current");
   const data = join(root, "data");
@@ -183,7 +185,10 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
       if (url.startsWith(prefix) && /\/(portable-server|reminder-\w+)\.mjs/.test(url)) {
         // Scope the platform to the copied modules; never change the host process.
         const inject = 'const process = Object.create(globalThis.process, {platform: {value: "' + platform + '"}, getuid: {value: () => 501}, env: {value: {}}});\n';
-        return { ...result, source: inject + Buffer.from(result.source).toString("utf8") };
+        const idle = fastIdle && url.endsWith("/portable-server.mjs")
+          ? 'Object.defineProperty(process, "argv", {value: []}); const setTimeout = (fn, ms, ...args) => globalThis.setTimeout(fn, ms === 8000 ? 500 : ms, ...args);\n'
+          : "";
+        return { ...result, source: inject + idle + Buffer.from(result.source).toString("utf8") };
       }
       return result;
     },
@@ -219,6 +224,7 @@ async function fixture(t, { platform = "win32", count = 1, provider } = {}) {
     export * from "node:fs/promises";
     import {fixture} from "./adapters.mjs";
     export const rename = (...args) => fixture.rename(...args);
+    export const readFile = (...args) => fixture.readFile(...args);
   `);
   Object.assign((await load("adapters.mjs")).fixture, os);
   if (provider) {
@@ -781,4 +787,95 @@ test("R04 external edit after snapshot is not rolled back over the user's change
   assert.equal(f.os.task, "disabled");
   assert.equal((await disk(f.settings)).reminders.enabled, true);
   assert.ok(!f.os.commands.includes("register-windows-reminder.ps1"));
+});
+
+// Only the last-page grace interval is shortened in this copied module.
+// HTTP, EventSource sockets, reminder processing and close events remain real.
+for (const phase of ["during lookup", "before lookup", "reopened"]) {
+  test("E idle shutdown after last browser session " + phase, async (t) => {
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const start = Promise.withResolvers(), gate = Promise.withResolvers();
+    const f = await fixture(t, { fastIdle: true, provider: async () => {
+      start.resolve();
+      await gate.promise;
+      return Response.json({ results: [] });
+    } });
+    const server = f.api.createAnthropologyServer({ autoClose: true });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = "http://127.0.0.1:" + server.address().port;
+    const session = async () => {
+      const page = await rawFetch(origin + "/api/browser-session");
+      assert.equal(page.status, 200);
+      const reader = page.body.getReader();
+      await reader.read();
+      return () => reader.cancel();
+    };
+    const { sessionToken } = await (await rawFetch(origin + "/api/runtime-status")).json();
+    const closePage = await session();
+    let closeReopened;
+    try {
+      if (phase === "before lookup") {
+        await closePage();
+        await pause(50);
+      }
+      const job = rawFetch(origin + "/api/reminders/run-now", {
+        method: "POST", headers: { "x-anthropology-canteen-session": sessionToken },
+      });
+      try {
+        await Promise.race([start.promise, job.then(() => assert.fail("Provider not reached"))]);
+        if (phase !== "before lookup") await closePage();
+        await pause(650);
+        assert.ok(server.listening, "must stay open during the check");
+      } finally {
+        gate.resolve();
+        const response = await job;
+        await response.text();
+        assert.ok(response.ok);
+      }
+      if (phase === "reopened") {
+        closeReopened = await session();
+        await pause(650);
+        assert.ok(server.listening, "new page cancels scheduled shutdown");
+        await closeReopened();
+      }
+      for (let i = 0; i < 35 && server.listening; i++) await pause(50);
+      assert.ok(!server.listening, "service must close when the last job and session finish");
+    } finally {
+      gate.resolve();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+}
+
+for (const sibling of [false, true]) {
+  test("E macOS settings with a complete ledger avoid redundant Windows secret scans, sibling=" + sibling, async t => {
+    const f = await fixture(t, { platform: "darwin" });
+    if (sibling) {
+      const folder = join(f.sandbox, "older", "data");
+      await mkdir(folder, { recursive: true });
+      await copyFile(f.settings, join(folder, basename(f.settings)));
+      await copyFile(f.primary, join(folder, basename(f.primary)));
+    }
+    let scans = 0;
+    const scan = async () => { scans++; return { candidates: [] }; };
+    for (let i = 0; i < 5; i++) await f.api.readLocalDataFile({ scan });
+    assert.equal(scans, 0);
+    assert.equal(f.os.keychainReads, 0);
+    assert.equal((await disk(f.settings)).reminders.enabled, true);
+  });
+}
+
+test("E repeated provider queries read settings without reparsing an already opened library", async t => {
+  const f = await fixture(t, { provider: () => Response.json({ results: [] }) });
+  const request = await f.client(f.api, "/api/");
+  assert.ok((await request("local-data", "GET")).ok);
+  f.os.reads.length = 0;
+  for (let i = 0; i < 3; i++) {
+    const result = await request("feed", "POST", { subscriptions: { scholar: scholars(1), journal: [], keyword: [] } });
+    assert.equal(result.status, 200);
+  }
+  assert.ok(f.os.reads.filter(file => file === f.settings).length >= 3);
+  assert.equal(f.os.reads.filter(file => file === f.primary).length, 0);
 });

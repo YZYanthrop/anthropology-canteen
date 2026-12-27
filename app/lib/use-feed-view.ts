@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { LocalData, Article, ArticleState, MatchKind } from "./local-data";
-import { associateArticles, resolveProfile } from "./article-associations";
+import { associateArticles, indexProfiles } from "./article-associations";
 import { articlePublication } from "./article-merge";
 import { comparePublicationDates, publicationIsAfterFollow } from "./publication-date";
 import { safeTimestamp } from "./local-snapshot";
@@ -106,12 +106,12 @@ export function useFeedView({
   }, [activeSubscription, articleArchive, feed, filter, query, states, subscriptions.journal]);
 
   const isScholarOverview = !activeSubscription && filter === "all";
-  const scholarCards = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
+  const lookupProfile = useMemo(() => indexProfiles(scholarProfiles), [scholarProfiles]);
+  const cards = useMemo(() => {
     return subscriptions.scholar
       .map((scholar) => {
         const attributed = associations.byScholar.get(scholar.subscriptionId) || [];
-        const cachedProfile = resolveProfile(scholarProfiles, scholar).profile;
+        const cachedProfile = lookupProfile(scholar).profile;
         const cachedArticles = (cachedProfile?.works || []).map(
           (work): Article => ({
             id: work.doi || work.id,
@@ -129,16 +129,16 @@ export function useFeedView({
             matches: [{ kind: "scholar", label: scholar.label, subscriptionId: scholar.subscriptionId }],
           }),
         );
+        const seenIds = new Set<string>(), seenDois = new Set<string>();
         const articles = [...attributed, ...cachedArticles]
           .filter((article) => !states[article.id]?.ignored)
-          .filter(
-            (article, index, all) =>
-              all.findIndex(
-                (item) =>
-                  item.id === article.id ||
-                  (item.doi && item.doi === article.doi),
-              ) === index,
-          )
+          .filter(article => {
+            const duplicate = seenIds.has(article.id) || (article.doi && seenDois.has(article.doi));
+            // Include aliases from duplicate records, as the original full scan did.
+            seenIds.add(article.id);
+            if (article.doi) seenDois.add(article.doi);
+            return !duplicate;
+          })
           .sort((a, b) => comparePublicationDates(
             { ...articlePublication(a), id: a.id },
             { ...articlePublication(b), id: b.id },
@@ -157,7 +157,12 @@ export function useFeedView({
           latest: articles[0],
           newArticleIds,
         };
-      })
+      });
+  }, [associations, lookupProfile, states, subscriptions.scholar]);
+
+  const scholarCards = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    return cards
       .filter(({ scholar, articles }) => {
         if (!normalizedQuery) return true;
         return [
@@ -186,7 +191,7 @@ export function useFeedView({
         if (b.latest) return 1;
         return a.scholar.label.localeCompare(b.scholar.label);
       });
-  }, [associations, query, scholarProfiles, states, subscriptions]);
+  }, [cards, query]);
 
   const unreadCount = (feed?.items || []).filter(
     (article) =>
@@ -194,12 +199,14 @@ export function useFeedView({
       !states[article.id]?.read &&
       !states[article.id]?.ignored,
   ).length;
-  const savedCount = Object.values(states).filter(
-    (state) => state.saved && !state.ignored,
-  ).length;
-  const ignoredCount = Object.values(states).filter(
-    (state) => state.ignored,
-  ).length;
+  const { savedCount, ignoredCount } = useMemo(() => {
+    let savedCount = 0, ignoredCount = 0;
+    for (const state of Object.values(states)) {
+      if (state.ignored) ignoredCount++;
+      else if (state.saved) savedCount++;
+    }
+    return { savedCount, ignoredCount };
+  }, [states]);
   const journalItems = useMemo(() => {
     const seen = new Set<string>();
     const duplicates = new Set<string>();

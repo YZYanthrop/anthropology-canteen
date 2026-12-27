@@ -611,14 +611,17 @@ export default function Home() {
     };
     const suppliedArticle =
       typeof articleOrId === "string" ? null : safeArticle(articleOrId);
-    const archiveSource = suppliedArticle
-      ? { ...localDataRef.current.articleArchive, [id]: suppliedArticle }
-      : localDataRef.current.articleArchive;
-    const nextArchive = reconcileArticleArchive(
-      nextStates,
-      archiveSource,
-      localDataRef.current.feed,
-    );
+    const previous = localDataRef.current;
+    const needsArchive = nextStates[id].saved || nextStates[id].ignored;
+    const snapshot = needsArchive
+      ? previous.feed?.items.findLast(item => item.id === id) || suppliedArticle || previous.articleArchive[id]
+      : undefined;
+    let nextArchive = previous.articleArchive;
+    if (snapshot !== nextArchive[id]) {
+      nextArchive = { ...nextArchive };
+      if (snapshot) nextArchive[id] = snapshot;
+      else delete nextArchive[id];
+    }
     setStates(nextStates);
     setArticleArchive(nextArchive);
     void persistLocalData({

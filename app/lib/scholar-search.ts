@@ -170,10 +170,22 @@ type OpenLibraryDocument = {
 
 const USER_AGENT = "AnthropologyCanteen/1.3.4";
 const RESPONSE_CACHE_TTL = 15 * 60 * 1000;
-const responseCache = new Map<
-  string,
-  { expiresAt: number; value?: unknown; pending?: Promise<unknown> }
->();
+type ScholarResponse = { expiresAt: number; size: number; value?: unknown; pending?: Promise<unknown> };
+const responseCache = new Map<string, ScholarResponse>();
+let cachedCharacters = 0;
+
+function dropResponse(key: string) {
+  cachedCharacters -= responseCache.get(key)?.size || 0;
+  responseCache.delete(key);
+}
+
+function trimResponses() {
+  while (responseCache.size > 512 || cachedCharacters > 8 * 1024 * 1024) {
+    const first = responseCache.keys().next();
+    if (first.done) break;
+    dropResponse(first.value);
+  }
+}
 
 export function configuredOpenAlexApiKey() {
   return typeof process !== "undefined"
@@ -476,9 +488,12 @@ function scholarWorkFromCrossref(work: CrossrefWork): ScholarWork | null {
 
 async function fetchJson<T>(url: URL, source: string, attempted?: Set<string>): Promise<T> {
   addOpenAlexApiKey(url);
-  const key = url.toString();
+  const semanticKey = url.hostname === "api.semanticscholar.org" ? configuredSemanticScholarApiKey() : "";
+  const key = JSON.stringify([url.toString(), semanticKey]);
   const cached = responseCache.get(key);
   if (cached?.value && cached.expiresAt > Date.now()) {
+    responseCache.delete(key);
+    responseCache.set(key, cached);
     return cached.value as T;
   }
   if (attempted) {
@@ -486,35 +501,34 @@ async function fetchJson<T>(url: URL, source: string, attempted?: Set<string>): 
     if (query) attempted.add(query);
   }
   if (cached?.pending) return cached.pending as Promise<T>;
+  if (cached) dropResponse(key);
   const pending = (async () => {
     const headers: Record<string, string> = {
       accept: "application/json",
       "user-agent": USER_AGENT,
     };
-    if (url.hostname === "api.semanticscholar.org") {
-      const apiKey = configuredSemanticScholarApiKey();
-      if (apiKey) headers["x-api-key"] = apiKey;
-    }
+    if (semanticKey) headers["x-api-key"] = semanticKey;
     const response = await fetch(url, {
       headers,
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error(`${source} ${response.status}`);
-    const value = (await response.json()) as T;
-    responseCache.set(key, {
-      expiresAt: Date.now() + RESPONSE_CACHE_TTL,
-      value,
-    });
-    return value;
+    return (await response.json()) as T;
   })();
-  responseCache.set(key, {
-    expiresAt: Date.now() + RESPONSE_CACHE_TTL,
-    pending,
-  });
+  responseCache.set(key, { expiresAt: 0, size: 0, pending });
+  trimResponses();
   try {
-    return await pending;
+    const value = await pending;
+    // An evicted lookup may finish after a subsequent request for the same URL.
+    if (responseCache.get(key)?.pending === pending) {
+      const size = key.length + JSON.stringify(value).length;
+      responseCache.set(key, { expiresAt: Date.now() + RESPONSE_CACHE_TTL, size, value });
+      cachedCharacters += size;
+      trimResponses();
+    }
+    return value;
   } catch (error) {
-    responseCache.delete(key);
+    if (responseCache.get(key)?.pending === pending) dropResponse(key);
     throw error;
   }
 }

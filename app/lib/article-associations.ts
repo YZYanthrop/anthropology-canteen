@@ -1,14 +1,37 @@
 import type { Article, Scholar, Subscriptions, ScholarWork, SearchResult, FeedResponse, LocalData } from "./local-data";
 import type { ArticleAuthor } from "./article-merge";
 import { articleDoi, articlePublication } from "./article-merge";
-import { normalizeScholarName, compareScholars, scholarIdentityKey } from "./scholar-identity";
+import { normalizeScholarName, compareScholars, scholarIdentityKey, scholarLookupKeys } from "./scholar-identity";
 import { journalForMatch } from "./journal";
 import { publicationIsAfterFollow } from "./publication-date";
 import { safeTimestamp } from "./local-snapshot";
 
 export function resolveProfile(profiles: LocalData["scholarProfiles"], person: SearchResult | Scholar) {
-  const matches = Object.entries(profiles).filter(([, profile]) =>
-    compareScholars(profile.candidate, person) === "same");
+  return selectProfile(Object.entries(profiles), person);
+}
+
+type ProfileEntry = [string, LocalData["scholarProfiles"][string]];
+export function indexProfiles(profiles: LocalData["scholarProfiles"]) {
+  const entries = Object.entries(profiles);
+  const positions = new Map<string, number[]>();
+  entries.forEach(([, profile], index) => {
+    for (const key of scholarLookupKeys(profile.candidate)) {
+      const group = positions.get(key) || [];
+      group.push(index);
+      positions.set(key, group);
+    }
+  });
+  return (person: Scholar) => {
+    const candidates = new Set<number>();
+    for (const key of scholarLookupKeys(person)) {
+      for (const index of positions.get(key) || []) candidates.add(index);
+    }
+    return selectProfile([...candidates].sort((a, b) => a - b).map(i => entries[i]), person);
+  };
+}
+
+function selectProfile(entries: ProfileEntry[], person: SearchResult | Scholar) {
+  const matches = entries.filter(([, profile]) => compareScholars(profile.candidate, person) === "same");
   const ambiguous = matches.some(([, a], index) => matches.slice(index + 1).some(([, b]) =>
     compareScholars(a.candidate, b.candidate) !== "same"));
   if (ambiguous) return { ambiguous };

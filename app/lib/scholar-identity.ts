@@ -101,3 +101,15 @@ export function formatScholarDisplayName(value: string) {
     )
     .replace(/\b([A-Z])\b(?!\.)/g, "$1.");
 }
+
+// Only index possible links. compareScholars still decides conflicts and
+// review status, even when several candidates share one of these IDs.
+export function scholarLookupKeys(person: Identifiers) {
+  const { openAlex, semantic, orcids } = providerIds(person);
+  return new Set([
+    ...openAlex.map(id => "a:" + id),
+    ...semantic.map(id => "s:" + id),
+    ...orcids.map(id => "o:" + id),
+    ...[person.subscriptionId, person.candidateId].filter((id): id is string => !!id?.startsWith("manual:")),
+  ]);
+}

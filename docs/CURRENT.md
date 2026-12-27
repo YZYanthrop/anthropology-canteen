@@ -1,6 +1,6 @@
 # Current project snapshot
 
-Last updated: 2026-12-27
+Last updated: 2026-12-28
 
 ## Stable product
 
@@ -21,7 +21,7 @@ Last updated: 2026-12-27
 
 ## Current work
 
-[审计](audits/r1-2026-12-19/README.md)已归档。用户已批准[全部 23 项修复](plans/r1-repair.md)，D 已完成，正在 E。见[进度](work/REPAIR.md)和[交接](handoffs/r1-repair.md)。未授权发布或修改系统任务。
+[审计](audits/r1-2026-12-19/README.md)已归档。用户已批准[全部 23 项修复](plans/r1-repair.md)，E 已完成，正在 F。见[进度](work/REPAIR.md)和[交接](handoffs/r1-repair.md)。未授权发布或修改系统任务。
 
 ## Previous release
 

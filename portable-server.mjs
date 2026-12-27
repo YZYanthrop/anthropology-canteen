@@ -54,7 +54,6 @@ const MIGRATION_SETTINGS_FIELDS = new Set([
   "reminders",
 ]);
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
-let activeReminderJobs = 0;
 let reminderMigration;
 const reminderRequestTimes = new Map();
 
@@ -127,7 +126,7 @@ async function readRequestBody(request) {
 }
 
 function jsonResponse(data, init = {}) {
-  return new Response(JSON.stringify(data, null, 2), {
+  return new Response(JSON.stringify(data), {
     ...init,
     headers: {
       "cache-control": "no-store",
@@ -1431,6 +1430,7 @@ async function writeLocalDataFile(value, expectedBytes) {
   await writeJsonAtomic(dataFile, data, {
     validate: validateMigrationData,
     validatePair: validateDataPair,
+    compact: true,
     ...(expectedBytes !== undefined ? { expectedBytes } : {}),
   });
   return data;
@@ -1685,6 +1685,12 @@ async function patchLocalDataFile(patch, { base, delta, uncertain = false, skipS
 
 async function readLocalSettingsFile() {
   await ensureSiblingMigration();
+  return readSettingsSnapshot();
+}
+
+// Provider requests still consult current settings and the recovery journal.
+// A library already opened by this server does not need to be parsed again.
+async function readSettingsSnapshot() {
   try {
     return cleanLocalSettings(
       await readJsonWithBackup(settingsFile, validateMigrationSettings),
@@ -1724,8 +1730,8 @@ function applyRuntimeSettings(settings) {
   }
 }
 
-async function refreshRuntimeSettings() {
-  const settings = await readLocalSettingsFile();
+async function refreshRuntimeSettings(libraryOpen = false) {
+  const settings = await (libraryOpen ? readSettingsSnapshot() : readLocalSettingsFile());
   applyRuntimeSettings(settings);
   return settings;
 }
@@ -1886,13 +1892,8 @@ async function readReminderStatus() {
 }
 
 async function runReminderJob(options = {}) {
-  activeReminderJobs += 1;
-  try {
-    const reminderModule = await import("./reminder-worker.mjs");
-    return await reminderModule.runReminderOnce(options);
-  } finally {
-    activeReminderJobs = Math.max(0, activeReminderJobs - 1);
-  }
+  const reminderModule = await import("./reminder-worker.mjs");
+  return reminderModule.runReminderOnce(options);
 }
 
 function schedulerReference(scheduler, fallback) {
@@ -2178,7 +2179,7 @@ async function handleReminderMutation(url, method, body, headers) {
   }
 }
 
-async function handleLocalData(url, method, body, headers) {
+async function handleLocalData(url, method, body, headers, onOpen) {
   if (url.pathname !== "/api/local-data") return undefined;
   if (!localRequestAuthorized(headers)) {
     return jsonResponse({ message: "本地数据请求未通过会话验证。" }, { status: 403 });
@@ -2186,6 +2187,7 @@ async function handleLocalData(url, method, body, headers) {
   try {
     if (method === "GET" || method === "HEAD") {
       const data = await readLocalDataFile();
+      onOpen(!isFirstUseData(data));
       return jsonResponse(method === "HEAD" ? null : data, {
         headers: { "x-canteen-feed": feedToken(data.feed) },
       });
@@ -2329,6 +2331,7 @@ export {
 export function createAnthropologyServer({ autoClose = false } = {}) {
   const browserSessions = new Set();
   let browserSessionSeen = false;
+  let libraryOpen = false;
   let closeTimer;
   let startupTimer;
   let shuttingDown = false;
@@ -2338,7 +2341,24 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
     closeTimer = undefined;
   };
 
+  // Count the handler, not the socket: a browser can disconnect while a
+  // reminder, settings transaction or local write still owns a lock.
+  let activeMutations = 0;
+  let startupExpired = false;
+  function scheduleIdleClose() {
+    if (!autoClose || shuttingDown || browserSessions.size || activeMutations ||
+        (!browserSessionSeen && !startupExpired) || closeTimer) return;
+    closeTimer = setTimeout(() => {
+      closeTimer = undefined;
+      if (!activeMutations && !browserSessions.size && server.listening) {
+        void shutdown(browserSessionSeen ? "last browser page closed" : "browser did not open");
+      }
+    }, browserSessionSeen ? 8_000 : 0);
+    closeTimer.unref();
+  }
+
   const server = createServer(async (incoming, outgoing) => {
+    let mutating = false;
     try {
       const host = incoming.headers.host || "";
       if (!parsedLocalHost(host)) {
@@ -2399,26 +2419,19 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
           cleaned = true;
           clearInterval(heartbeat);
           browserSessions.delete(session);
-          if (
-            autoClose &&
-            browserSessionSeen &&
-            browserSessions.size === 0 &&
-            !shuttingDown &&
-            activeReminderJobs === 0
-          ) {
-            clearCloseTimer();
-            closeTimer = setTimeout(
-              () => void shutdown("last browser page closed"),
-              8_000,
-            );
-            closeTimer.unref();
-          }
+          scheduleIdleClose();
         };
         incoming.once("aborted", cleanup);
         outgoing.once("close", cleanup);
         return;
       }
 
+      if (autoClose && ["POST", "PATCH", "PUT", "DELETE"].includes(incoming.method) &&
+          ["/api/local-data", "/api/local-settings", "/api/reminders/"].some(prefix => url.pathname.startsWith(prefix))) {
+        mutating = true;
+        activeMutations++;
+        clearCloseTimer();
+      }
       const body = await readRequestBody(incoming);
       const request = new Request(url, {
         method: incoming.method,
@@ -2431,6 +2444,7 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
           incoming.method || "GET",
           body,
           incoming.headers,
+          (opened) => { libraryOpen = opened; },
         );
       if (!response) {
         response = await handleReminders(
@@ -2459,7 +2473,7 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
       if (response.status === 404) {
         // The shell must render even when the local API is read-only or
         // returning a recovery error. Only API routes use provider settings.
-        if (url.pathname.startsWith("/api/")) await refreshRuntimeSettings();
+        if (url.pathname.startsWith("/api/")) await refreshRuntimeSettings(libraryOpen);
         response = await worker.fetch(
           request,
           { ASSETS: { fetch: serveAsset } },
@@ -2504,6 +2518,11 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
       outgoing.statusCode = 500;
       outgoing.setHeader("content-type", "text/plain; charset=utf-8");
       outgoing.end("Anthropology Canteen could not complete this request.");
+    } finally {
+      if (mutating) {
+        activeMutations--;
+        scheduleIdleClose();
+      }
     }
   });
 
@@ -2530,11 +2549,16 @@ export function createAnthropologyServer({ autoClose = false } = {}) {
   }
 
   server.shutdown = shutdown;
+  server.once("close", () => {
+    clearCloseTimer();
+    if (startupTimer) clearTimeout(startupTimer);
+  });
   server.on("listening", () => {
     if (!autoClose) return;
     startupTimer = setTimeout(() => {
       if (!browserSessionSeen && !shuttingDown) {
-        void shutdown("browser did not open");
+        startupExpired = true;
+        scheduleIdleClose();
       }
     }, 90_000);
     startupTimer.unref();

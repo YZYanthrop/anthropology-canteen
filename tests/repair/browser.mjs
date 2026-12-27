@@ -79,6 +79,11 @@ async function open(data, opts = {}) {
       opts.saving = true;
       await opts.pauseSave;
     }
+    if (path === '/api/local-data' && r.method() === 'PATCH' && opts.loseGroup &&
+        Object.keys(r.postDataJSON().patch?.states || {}).length > 1) {
+      opts.loseAck = true;
+      opts.loseGroup = false;
+    }
     if (path === '/api/local-data' && r.method() === 'PATCH' && opts.loseAck) {
       // The server committed the request, but the page never saw its ACK.
       opts.loseAck = false;
@@ -1141,4 +1146,72 @@ test('D-stage reminder draft remains editable after failed save and restores key
   await dialog.waitFor({ state: "hidden" });
   await until(() => trigger.evaluate(e => e === document.activeElement));
   assert.equal(attempts, 1);
+});
+
+for (const lost of [false, true]) {
+  test('Q01 burst saves preserve twelve independent articles, lost grouped ACK=' + lost, async () => {
+    const d = journalData();
+    d.feed.items = seq(12, i => ({ ...article(i), matches: d.feed.items[0].matches }));
+    const hold = Promise.withResolvers();
+    const opts = { pauseSave: hold.promise, loseGroup: lost };
+    try {
+      const p = await open(d, opts);
+      await journals(p);
+      await p.getByText('♡ 收藏', { exact: true }).evaluateAll(buttons => buttons.forEach(b => b.click()));
+      await until(() => opts.saving);
+      hold.resolve();
+      await until(async () => Object.keys((await disk()).states).length === 12);
+      if (lost) {
+        assert.equal(opts.loseGroup, false, "no grouped save");
+        const retry = p.getByRole('button', { name: '重试保存' });
+        await retry.waitFor();
+        assert.equal(opts.committed, 200);
+        const revision = (await disk()).revision;
+        await retry.click();
+        await p.getByText('已保存到当前文件夹', { exact: true }).waitFor();
+        assert.equal((await disk()).revision, revision);
+      } else {
+        assert.ok(opts.writes <= 3, 'backlog requests: ' + opts.writes);
+      }
+      const actual = await restart();
+      for (const a of d.feed.items) {
+        assert.equal(actual.states[a.id].saved, true);
+        assert.equal(actual.articleArchive[a.id].title, a.title);
+      }
+    } finally {
+      hold.resolve();
+    }
+  });
+}
+
+test('Q01 a rejected group falls back to individual saves without dropping adjacent edits', async () => {
+  const d = journalData();
+  d.feed.items = seq(5, i => ({ ...article(i), matches: d.feed.items[0].matches }));
+  const hold = Promise.withResolvers();
+  const opts = { pauseSave: hold.promise };
+  let rejections = 0;
+  try {
+    const p = await open(d, opts);
+    await journals(p);
+    await p.route("**/api/local-data", route => {
+      const r = route.request();
+      if (r.method() === "PATCH" && Object.keys(r.postDataJSON().patch.states).length > 1) {
+        rejections++;
+        return route.fulfill({ status: 409, json: { code: "DATA_CONFLICT" } });
+      }
+      return route.fallback();
+    });
+    await p.getByText('♡ 收藏', { exact: true }).evaluateAll(buttons => buttons.forEach(b => b.click()));
+    await until(() => opts.saving);
+    hold.resolve();
+    await p.getByText('已保存到当前文件夹', { exact: true }).waitFor();
+    assert.ok(rejections > 0);
+    const saved = await restart();
+    for (const a of d.feed.items) {
+      assert.equal(saved.states[a.id].saved, true);
+      assert.equal(saved.articleArchive[a.id].title, a.title);
+    }
+  } finally {
+    hold.resolve();
+  }
 });
