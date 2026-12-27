@@ -284,3 +284,28 @@ test("Q02 provider failure midway cannot masquerade as a complete translation, r
   down = false;
   assert.equal((await (await translate(text)).json()).translation, text);
 });
+
+test("Q02 UTF-8 segments never break a code point or exceed the outbound part budget", async t => {
+  const parts = providers(t, echo);
+  const text = "x".repeat(449) + "𠮷" + "文".repeat(1200) + " ending";
+  const response = await translate(text);
+  assert.ok(response.ok);
+  assert.equal((await response.json()).translation, text);
+  for (const u of parts) assert.ok(Buffer.byteLength(u.searchParams.get("q")) <= 450);
+});
+
+test("Q02 a translation that cannot fit the existing local format is not reported as saved", async t => {
+  providers(t, () => json({ responseData: { translatedText: "译".repeat(12001) }, responseStatus: 200 }));
+  const response = await translate("Short");
+  assert.equal(response.ok, false);
+  const failure = await response.json();
+  assert.ok(!failure.translation);
+  assert.match(failure.message, /过长|太长/);
+});
+
+test("Q02 oversized input is rejected before contacting the provider", async t => {
+  const parts = providers(t, echo);
+  const response = await translate("W".repeat(12001));
+  assert.equal(response.ok, false);
+  assert.equal(parts.length, 0);
+});

@@ -114,11 +114,13 @@ export default function Home() {
     useState<SubscriptionSelection>(null);
   const [historyScholar, setHistoryScholar] = useState<string>();
   const [query, setQuery] = useState("");
+  const [followsOpen, setFollowsOpen] = useState(true);
   const [states, setStates] = useState<Record<string, ArticleState>>({});
   const [articleArchive, setArticleArchive] = useState<Record<string, Article>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [translating, setTranslating] = useState<string | null>(null);
+  const [translating, setTranslating] = useState<ReadonlySet<string>>(new Set());
+  const translationRequests = useRef(new Set<string>());
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [addOpen, setAddOpen] = useState(false);
   const [addKind, setAddKind] = useState<MatchKind>("scholar");
@@ -1135,7 +1137,9 @@ export default function Home() {
       showNotice("这条记录没有可翻译的摘要");
       return;
     }
-    setTranslating(article.id);
+    if (translationRequests.current.has(article.id)) return;
+    translationRequests.current.add(article.id);
+    setTranslating(new Set(translationRequests.current));
     try {
       const response = await fetch("/api/translate", {
         method: "POST",
@@ -1146,20 +1150,21 @@ export default function Home() {
         translation?: string;
         message?: string;
       };
-      if (!response.ok || !data.translation) {
+      if (!response.ok || !data.translation?.trim() || data.translation.length > 12_000) {
         showError(data.message || "中文翻译暂时不可用");
         return;
       }
       const next = {
         ...localDataRef.current.translations,
-        [article.id]: data.translation!,
+        [article.id]: data.translation,
       };
       setTranslations(next);
       persistLocalData({ translations: next }, [article.id], { message: "已生成中文摘要" });
     } catch {
       showError("中文翻译暂时不可用");
     } finally {
-      setTranslating(null);
+      translationRequests.current.delete(article.id);
+      setTranslating(new Set(translationRequests.current));
     }
   }
 
@@ -1310,6 +1315,10 @@ export default function Home() {
 
   return (
     <main className="app-shell">
+      <a className="skip-feed" href="#feed" onClick={(event) => {
+        event.preventDefault();
+        document.getElementById("feed")?.focus();
+      }}>跳至正文</a>
       <header className="topbar">
         <button
           type="button"
@@ -1375,11 +1384,21 @@ export default function Home() {
             ))}
           </nav>
 
+          <details className="backup-instructions">
+            <summary>备份与恢复</summary>
+            <p>有修改时先等页面显示已保存，再关闭所有页面，等待程序退出。在没有提醒任务运行时，备份整个 data 文件夹，保留日期和原文件夹。备份可能包含密钥和邮箱设置，请勿分享。</p>
+            <p>恢复时将同版本便携包解压到新目录，使用随附的旧版资料导入工具，按提示选择备份。若提示恢复未完成，请保留新旧目录和恢复日志，暂停覆盖或反复导入。</p>
+          </details>
           <div className="divider" />
 
           <section className="subscriptions">
             <div className="section-heading">
-              <span>我的关注</span>
+              <button className="toggle-follows" type="button"
+                aria-controls="follow-list" aria-expanded={followsOpen}
+                aria-label={followsOpen ? "收起关注列表" : "展开关注列表"}
+                onClick={() => setFollowsOpen(value => !value)}>
+                我的关注 <span aria-hidden="true">{followsOpen ? "⌃" : "⌄"}</span>
+              </button>
               <button
                 aria-label="添加关注项"
                 title="搜索并添加关注"
@@ -1388,51 +1407,53 @@ export default function Home() {
                 ＋
               </button>
             </div>
-            <SubscriptionGroup
-              title="学者"
-              items={subscriptions.scholar.map((item) => ({
-                id: item.subscriptionId,
-                label: item.label,
-              }))}
-              kind="scholar"
-              activeId={activeSubscription?.id}
-              onSelect={(item) => {
-                const scholar = subscriptions.scholar.find(
-                  (candidate) => candidate.subscriptionId === item.id,
-                );
-                if (scholar) void openScholar(scholar);
-              }}
-              onRemove={(item) =>
-                removeSubscription("scholar", item.label, item.id)
-              }
-            />
-            <SubscriptionGroup
-              title="期刊"
-              items={journalItems}
-              kind="journal"
-              activeId={activeSubscription?.kind === "journal" ? activeSubscription.id : undefined}
-              onSelect={(item) =>
-                void selectSubscription("journal", item.label, item.id)
-              }
-              onRemove={(item) =>
-                removeSubscription("journal", item.label, item.id)
-              }
-            />
-            <SubscriptionGroup
-              title="关键词"
-              items={subscriptions.keyword.map((item) => ({
-                id: item.root,
-                label: keywordGroupLabel(item),
-              }))}
-              kind="keyword"
-              activeId={activeSubscription?.kind === "keyword" ? activeSubscription.id : undefined}
-              onSelect={(item) =>
-                void selectSubscription("keyword", item.label, item.id)
-              }
-              onRemove={(item) =>
-                removeSubscription("keyword", item.label, item.id)
-              }
-            />
+            <div id="follow-list" className="follow-list" hidden={!followsOpen}>
+              <SubscriptionGroup
+                title="学者"
+                items={subscriptions.scholar.map((item) => ({
+                  id: item.subscriptionId,
+                  label: item.label,
+                }))}
+                kind="scholar"
+                activeId={activeSubscription?.id}
+                onSelect={(item) => {
+                  const scholar = subscriptions.scholar.find(
+                    (candidate) => candidate.subscriptionId === item.id,
+                  );
+                  if (scholar) void openScholar(scholar);
+                }}
+                onRemove={(item) =>
+                  removeSubscription("scholar", item.label, item.id)
+                }
+              />
+              <SubscriptionGroup
+                title="期刊"
+                items={journalItems}
+                kind="journal"
+                activeId={activeSubscription?.kind === "journal" ? activeSubscription.id : undefined}
+                onSelect={(item) =>
+                  void selectSubscription("journal", item.label, item.id)
+                }
+                onRemove={(item) =>
+                  removeSubscription("journal", item.label, item.id)
+                }
+              />
+              <SubscriptionGroup
+                title="关键词"
+                items={subscriptions.keyword.map((item) => ({
+                  id: item.root,
+                  label: keywordGroupLabel(item),
+                }))}
+                kind="keyword"
+                activeId={activeSubscription?.kind === "keyword" ? activeSubscription.id : undefined}
+                onSelect={(item) =>
+                  void selectSubscription("keyword", item.label, item.id)
+                }
+                onRemove={(item) =>
+                  removeSubscription("keyword", item.label, item.id)
+                }
+              />
+            </div>
           </section>
 
           <div className="sidebar-note">
@@ -1449,7 +1470,7 @@ export default function Home() {
           </div>
         </aside>
 
-        <section className="feed">
+        <section id="feed" className="feed" tabIndex={-1} aria-label="文章与学者动态">
           <div className="feed-heading">
             <div>
               <p className="eyebrow">
@@ -2006,9 +2027,9 @@ export default function Home() {
                           <button
                             className="inline-translate"
                             onClick={() => void translateAbstract(article)}
-                            disabled={translating === article.id}
+                            disabled={translating.has(article.id)}
                           >
-                            {translating === article.id
+                            {translating.has(article.id)
                               ? "翻译中…"
                               : "一键翻译中文"}
                           </button>

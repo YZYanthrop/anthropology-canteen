@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { localApiHeaders, portableSessionToken } from "../lib/portable-api";
+import { localApiHeaders, portableSessionToken, resetPortableSession } from "../lib/portable-api";
 import { useDialogFocus } from "../lib/use-dialog-focus";
 
 type ReminderStatus = {
@@ -196,9 +196,12 @@ export function ReminderSettings({ showNotice, showError }: {
   showError: (message: string) => void;
 }) {
   const [reminderStatus, setReminderStatus] = useState<ReminderStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
   // Keep the overlay outside the sticky header and within the app theme.
   const [dialogRoot, setDialogRoot] = useState<HTMLElement | null>(null);
-  const [reminderSaving, setReminderSaving] = useState(false);
+  const [saving, setReminderSaving] = useState(false);
+  const reminderSaving = saving || checkingStatus;
   const [reminderSecretInput, setReminderSecretInput] = useState("");
   const [reminderConfig, setReminderConfig] = useState<ReminderFormConfig>(
     DEFAULT_REMINDER_CONFIG,
@@ -250,19 +253,31 @@ export function ReminderSettings({ showNotice, showError }: {
   }
 
   async function loadReminderStatus(syncForm = true) {
+    setCheckingStatus(true);
     try {
       const token = await portableSessionToken();
       setReminderSessionToken(token);
       const response = await fetch("/api/reminders/status", {
         headers: await localApiHeaders(),
+        signal: AbortSignal.timeout(30_000),
         cache: "no-store",
       });
+      if (response.status === 403) resetPortableSession();
       if (!response.ok) throw new Error("无法核对后台提醒");
-      applyReminderStatus((await response.json()) as ReminderStatus, syncForm);
+      const status = await response.json() as ReminderStatus;
+      if (typeof status?.config?.enabled !== "boolean") throw new Error("提醒设置不完整");
+      if (syncForm && dialogRoot) {
+        window.requestAnimationFrame(() => reminderInitialFocusRef.current?.focus());
+      }
+      applyReminderStatus(status, syncForm);
+      setStatusFailed(false);
     } catch {
+      setStatusFailed(true);
       setReminderStatus((previous) => previous ? { ...previous,
         scheduler: { ...previous.scheduler, installed: false, status: "unknown", needsMigration: false, stalePath: "" },
       } : previous);
+    } finally {
+      setCheckingStatus(false);
     }
   }
 
@@ -480,14 +495,33 @@ export function ReminderSettings({ showNotice, showError }: {
 
   return (
     <>
-      {reminderStatus && (
-        <button
-          className="refresh-button"
-          onClick={(event) => openReminderModal(event.currentTarget)}
-          title="设置每日、每周或每月邮件提醒"
-        >
-          {reminderEnabled ? "邮件提醒已开" : "邮件提醒"}
-        </button>
+      <button
+        className="refresh-button"
+        disabled={!reminderStatus && !statusFailed}
+        onClick={(event) => openReminderModal(event.currentTarget)}
+        title="设置每日、每周或每月邮件提醒"
+      >
+        {!reminderStatus
+          ? statusFailed ? "邮件提醒待核对" : "邮件提醒核对中"
+          : reminderEnabled ? "邮件提醒已开" : "邮件提醒"}
+      </button>
+      {dialogRoot && !reminderStatus && createPortal(
+        <div className="modal-backdrop" role="presentation" onMouseDown={closeReminderModal}>
+          <section ref={reminderDialogRef} className="add-modal reminder-retry"
+            role="dialog" aria-modal="true" aria-labelledby="retry-title" tabIndex={-1}
+            onMouseDown={(event) => event.stopPropagation()}>
+            <h2 id="retry-title">暂时无法读取邮件提醒设置</h2>
+            <p>目前无法确认后台提醒是否运行。请确认程序仍在原文件夹中运行，再重新核对。核对不会发送邮件或更改任务。</p>
+            <div>
+              <button type="button" className="primary-button" aria-disabled={checkingStatus}
+                onClick={() => { if (!checkingStatus) void loadReminderStatus(); }}>
+                {checkingStatus ? "正在核对…" : "重新核对"}
+              </button>
+              <button type="button" onClick={closeReminderModal}>关闭</button>
+            </div>
+          </section>
+        </div>,
+        dialogRoot,
       )}
       {dialogRoot && reminderStatus && createPortal(
         <div className="modal-backdrop" role="presentation" onMouseDown={closeReminderModal}>

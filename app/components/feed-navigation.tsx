@@ -12,7 +12,6 @@ export function UpdateDetails({ update, failedProviders, lastSuccessfulUpdate }:
       <p>上次成功取得数据：{lastSuccessfulUpdate}</p>
       {update.showUnchecked && <p>未检查：{update.counts.unchecked} 项</p>}
       {update.showResults && <>
-        <p>检查对象：关注的学者和期刊</p>
         <ul>
           <li>已完成检查：{update.counts.success} 项</li>
           <li>部分来源暂时无法查询：{update.counts.partial} 项</li>
@@ -20,7 +19,11 @@ export function UpdateDetails({ update, failedProviders, lastSuccessfulUpdate }:
           <li>未检查：{update.counts.unchecked} 项</li>
         </ul>
         {failedProviders.length > 0 && <p>暂时无法查询的数据来源：{failedProviders.join("、")}</p>}
-        <p className="update-explanation">完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。</p>
+        <details>
+          <summary>检查范围与计数说明</summary>
+          <p>检查对象：关注的学者和期刊</p>
+          <p className="update-explanation">完成检查不代表有新文章，也不保证数据来源已收录全部成果。关键词组只用于匹配文章。</p>
+        </details>
       </>}
     </div>
   );

@@ -1519,6 +1519,7 @@ mark {
 
 .update-details p { margin: 0 0 8px; }
 .update-details ul { margin: 0 0 8px; padding-left: 18px; }
+.update-details summary { cursor: pointer; color: var(--forest); }
 .update-details .update-explanation { margin-bottom: 0; }
 
 .signal-card .section-heading small {
@@ -2379,7 +2380,7 @@ mark {
 
   .filter-nav button em,
   .filter-nav .nav-icon,
-  .sidebar-note,
+  .sidebar-note small,
   .sidebar .divider {
     display: none;
   }
@@ -3119,4 +3120,104 @@ mark {
 
 .app-shell.app-shell .search input {
   font-size: 13px;
+}
+
+/* Keep keyboard navigation independent of the length of the followed list. */
+.skip-feed {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 100;
+  transform: translateY(-160%);
+  border-radius: 8px;
+  padding: 12px 16px;
+  background: var(--forest);
+  color: var(--paper);
+}
+
+.skip-feed:focus { transform: none; }
+.feed { scroll-margin-top: 100px; min-width: 0; }
+
+.feed:focus-visible,
+.backup-instructions summary:focus-visible,
+.update-details summary:focus-visible,
+.subscription-group summary:focus-visible {
+  outline: 2px solid var(--forest);
+  outline-offset: 3px;
+}
+
+.section-heading .toggle-follows {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  min-height: 32px;
+  border: 0;
+  padding: 0 6px 0 0;
+  color: var(--forest);
+  font-weight: 700;
+}
+
+.backup-instructions {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 10px 8px 0;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.backup-instructions summary { cursor: pointer; }
+.backup-instructions p { margin: 8px 0; }
+.reminder-retry { padding: 26px; width: min(440px, 100%); }
+.reminder-retry h2 { font-size: 19px; margin: 0; }
+.reminder-retry p { color: var(--muted); font-size: 14px; line-height: 1.8; }
+.reminder-retry > div { display: flex; align-items: center; gap: 14px; }
+.reminder-retry button:not(.primary-button) {
+  border: 0;
+  color: var(--forest);
+  background: transparent;
+  padding: 12px 16px;
+  cursor: pointer;
+}
+
+@media (max-width: 820px) {
+  .feed { scroll-margin-top: 142px; }
+  .follow-list {
+    max-height: min(18vh, 120px);
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 0 4px;
+  }
+  .subscription-group { margin-top: 8px; }
+  .subscription-group li { min-width: 0; }
+  .section-heading button { min-width: 44px; min-height: 44px; }
+  .subscriptions { margin-top: 8px; padding: 6px 10px 10px; }
+  .backup-instructions { margin-top: 2px; }
+  .backup-instructions summary { padding: 5px 0; }
+  .sidebar { margin-bottom: 16px; }
+  .topbar { gap: 8px; padding: 10px 12px; }
+  .topbar .brand { min-width: 0; grid-row: 1; grid-column: 1; justify-self: start; }
+  .workspace { padding-top: 12px; }
+  .sidebar-note { margin-top: 6px; padding: 2px 10px; background: none; border: 0; }
+  .feed-heading { margin-bottom: 14px; }
+  .update-health-compact { padding: 8px 10px; margin-bottom: 10px; }
+  .update-health-compact .update-details { line-height: 1.55; }
+  .update-health-compact .update-details p { margin: 0 0 3px; }
+  .update-health-compact .update-details ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 14px;
+    margin: 4px 0;
+    padding: 0;
+    list-style: none;
+  }
+  .topbar-actions .refresh-button { white-space: nowrap; }
+  .reminder-modal { max-height: 100dvh; }
+  .write-warning { flex-wrap: wrap; overflow-wrap: anywhere; }
+}
+@media (max-width: 600px) {
+  .brand strong { display: none; }
+  .subscription-group ul { grid-template-columns: minmax(0, 1fr); }
+  .topbar-actions .refresh-button { padding-inline: 8px; }
+  .reminder-modal, .add-modal { max-width: 100%; overflow-wrap: anywhere; }
 }

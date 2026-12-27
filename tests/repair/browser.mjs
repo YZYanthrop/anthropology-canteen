@@ -45,6 +45,10 @@ async function open(data, opts = {}) {
     const r = route.request(), u = new URL(r.url()), path = u.pathname;
     if (u.origin !== url)
       return route.abort();
+    if (path === '/api/reminders/status' && opts.slowStatus) {
+      opts.checking = true;
+      await opts.slowStatus;
+    }
     if (path === '/api/reminders/status' && opts.noStatus) {
       opts.refused = true;
       return route.fulfill({ status: 500, json: { message: 'fixture' } });
@@ -1213,5 +1217,101 @@ test('Q01 a rejected group falls back to individual saves without dropping adjac
     }
   } finally {
     hold.resolve();
+  }
+});
+
+test('Q02 long retry preserves a saved translation until even the last segment succeeds', async t => {
+  const d = journalData();
+  const abstract = seq(11, i => "Segment" + i + " " + "x".repeat(250) + ".").join(" ");
+  d.feed.items[0].abstract = abstract;
+  d.translations.p1 = "已有完整译文";
+  const p = await open(d);
+  await journals(p);
+  const original = globalThis.fetch;
+  let down = true, tail = 0;
+  t.mock.method(globalThis, "fetch", async (input, options) => {
+    const u = new URL(input.url || input);
+    if (u.hostname !== "api.mymemory.translated.net") return original(input, options);
+    const text = u.searchParams.get("q");
+    if (text.includes("Segment11")) {
+      tail++;
+      if (down) return Response.json({}, { status: 429 });
+    }
+    return Response.json({ responseStatus: 200, responseData: { translatedText: text } });
+  });
+  const button = p.getByRole("button", { name: "一键翻译中文" });
+  const failed = p.waitForResponse(r => r.url().endsWith("/api/translate"));
+  await button.click();
+  assert.equal((await failed).ok(), false);
+  assert.ok(await p.getByText("已有完整译文").isVisible());
+  assert.equal((await disk()).translations.p1, "已有完整译文");
+  await p.getByText(/未完成翻译|翻译未完成/).first().waitFor();
+  down = false;
+  await action(() => button.click());
+  assert.equal(tail, 2);
+  assert.equal((await restart()).translations.p1, abstract);
+});
+
+test('Q03 narrow list can fold and return, with backup instructions and a real feed focus target', async () => {
+  const p = await open(fixture(60, 20, 20), { width: 320 });
+  const toggle = p.getByRole("button", { name: "收起关注列表" });
+  assert.equal(await toggle.count(), 1);
+  await toggle.press("Enter");
+  assert.equal(await p.locator(".subscription-name:visible").count(), 0);
+  await p.getByRole("button", { name: "展开关注列表" }).press("Space");
+  assert.equal(await p.locator(".subscription-name:visible").count(), 100);
+  await p.getByText("备份与恢复", { exact: true }).first().press("Enter");
+  assert.ok(await p.getByText(/备份整个 data/).first().isVisible());
+  await p.getByText(/跳至正文|跳到正文/).first().press("Enter");
+  assert.equal(await p.evaluate(() => document.activeElement === document.querySelector(".feed")), true);
+  assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+});
+
+test('Q03 populated health summary leaves the first scholar in reach on a short screen', async () => {
+  const d = fixture(60, 20, 20);
+  d.feed.coverage = d.subscriptions.scholar.map(s => ({
+    kind: 'scholar', label: s.label, subscriptionId: s.subscriptionId,
+    status: 'success', providers: [{ provider: 'openalex', status: 'success' }],
+  }));
+  const p = await open(d, { width: 320 });
+  for (const width of [320, 390, 640]) {
+    await p.setViewportSize({ width, height: 720 });
+    const panel = p.getByRole('region', { name: '更新情况摘要' });
+    assert.ok(await panel.getByText('已完成检查：60 项').isVisible());
+    assert.ok(await panel.getByText('未检查：20 项').isVisible());
+    const layout = await p.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      top: document.querySelector('.scholar-card').getBoundingClientRect().top + scrollY,
+      home: document.querySelector('.brand').getBoundingClientRect().left,
+      refresh: document.querySelector('.refresh-button').getBoundingClientRect().left,
+    }));
+    assert.ok(layout.top < 720 && layout.overflow <= 0 && layout.home < layout.refresh,
+      JSON.stringify({ width, ...layout }));
+  }
+});
+
+test('Q03 mobile backup guidance has a visible disk save confirmation', async () => {
+  const p = await open(journalData(), { width: 320 });
+  await journals(p);
+  await action(() => p.getByText('♡ 收藏', { exact: true }).first().click());
+  assert.ok((await disk()).states.p1.saved);
+  assert.ok(await p.getByText('已保存到当前文件夹', { exact: true }).isVisible());
+});
+
+test('Q03 slow reminder checks show a non-interactive pending state', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const opts = { slowStatus: promise, width: 320 };
+  try {
+    const p = await open(fixture(1), opts);
+    await until(() => opts.checking);
+    const button = p.locator('button[title*="设置每日"]');
+    assert.equal(await button.count(), 1);
+    assert.ok(await button.isVisible() && await button.isDisabled());
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    resolve();
+    await p.getByRole('button', { name: '邮件提醒', exact: true }).waitFor();
+    assert.ok(await button.isEnabled());
+  } finally {
+    resolve();
   }
 });
