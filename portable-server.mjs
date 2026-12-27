@@ -21,6 +21,8 @@ import {
   inspectReminderSecret,
   readJsonWithBackup,
   readReminderState,
+  validateLibraryFields,
+  validateReminderFields,
   validateReminderState as validateMigrationReminderState,
   saveReminderSecret,
   withDirectoryLock,
@@ -894,16 +896,7 @@ function validateMigrationData(value) {
   if (!isPlainObject(value.subscriptions) || !isPlainObject(value.states)) {
     throw new Error("invalid-data");
   }
-  for (const kind of ["journal", "scholar", "keyword"]) {
-    if (!Array.isArray(value.subscriptions[kind])) throw new Error("invalid-data");
-  }
-  if ("revision" in value && (!Number.isSafeInteger(value.revision) || value.revision < 0)) {
-    throw new Error("invalid-data");
-  }
-  for (const field of ["translations", "articleArchive", "scholarProfiles"]) {
-    if (value[field] != null && !isPlainObject(value[field])) throw new Error("invalid-data");
-  }
-  if (value.feed != null && !Array.isArray(value.feed.items)) throw new Error("invalid-data");
+  validateLibraryFields(value);
 }
 
 function validateMigrationSettings(value) {
@@ -917,9 +910,7 @@ function validateMigrationSettings(value) {
   for (const key of ["openAlexApiKey", "semanticScholarApiKey"]) {
     if (key in value && typeof value[key] !== "string") throw new Error("invalid-settings");
   }
-  if ("reminders" in value && !isPlainObject(value.reminders)) {
-    throw new Error("invalid-settings");
-  }
+  validateReminderFields(value.reminders);
 }
 
 function validateMigrationReminderSecret(value) {
@@ -1656,6 +1647,12 @@ function mergeLocalChanges(current, base, patch, skipStaleFeed) {
 
 async function patchLocalDataFile(patch, { base, delta, uncertain = false, skipStaleFeed = false } = {}) {
   if (!isPlainObject(patch) || (delta && !base)) throw invalidData();
+  try {
+    validateLibraryFields(patch);
+    if (dataMaps.some(key => Object.hasOwn(patch, key) && patch[key] == null)) throw invalidData();
+  } catch {
+    throw invalidData();
+  }
   return withDirectoryLock(localDataLockPath(), async () => {
     await assertMigrationReady(dataRoot);
     let target = await readMigrationTarget(dataFile, validateMigrationData);

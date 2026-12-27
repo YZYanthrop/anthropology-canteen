@@ -107,7 +107,7 @@ function validateReminderSecretSchema(value, label) {
   }
 }
 
-async function validatedJson(path, label, kind, validateReminderStateSchema) {
+async function validatedJson(path, label, kind, validators) {
   const bytes = await readFile(path);
   let value;
   try {
@@ -118,9 +118,13 @@ async function validatedJson(path, label, kind, validateReminderStateSchema) {
   if (!isObject(value)) {
     throw new Error(`${label} must contain a JSON object.`);
   }
-  if (kind === "data") validateDataSchema(value, label);
-  else if (kind === "settings") validateSettingsSchema(value, label);
-  else if (kind === "reminder-state") validateReminderStateSchema(value, label);
+  if (kind === "data") {
+    validateDataSchema(value, label);
+    validators.validateLibraryFields(value);
+  } else if (kind === "settings") {
+    validateSettingsSchema(value, label);
+    validators.validateReminderFields(value.reminders);
+  } else if (kind === "reminder-state") validators.validateReminderState(value);
   else if (kind === "reminder-secret") validateReminderSecretSchema(value, label);
   return bytes;
 }
@@ -215,7 +219,8 @@ export async function importPortableData({ source, targetRoot, transactionOption
   // Packaged tools and the source checkout share the same migration utility.
   const utilityUrl = new URL(basename(dirname(fileURLToPath(import.meta.url))) === "shared"
     ? "../../reminder-utils.mjs" : "../reminder-utils.mjs", import.meta.url);
-  const { installFileTransaction, assertMigrationReady, withDirectoryLock, validateReminderState } = await import(utilityUrl.href);
+  const utilities = await import(utilityUrl.href);
+  const { installFileTransaction, assertMigrationReady, withDirectoryLock } = utilities;
   await checkSource(sourceDirectory, assertMigrationReady);
   await assertNoLiveServer(targetDirectory);
   await assertMigrationReady(targetDirectory);
@@ -228,7 +233,7 @@ export async function importPortableData({ source, targetRoot, transactionOption
     const path = name === DATA_NAME ? dataFile : join(sourceDirectory, name);
     const destination = join(targetDirectory, name);
     const expectedBytes = await readOptional(destination);
-    const bytes = name === DATA_NAME || await exists(path) ? await validatedJson(path, name, kind, validateReminderState) : null;
+    const bytes = name === DATA_NAME || await exists(path) ? await validatedJson(path, name, kind, utilities) : null;
     snapshots.push({ path, bytes });
     if (bytes === null) continue;
     const previousBackup = await readOptional(destination + ".backup");

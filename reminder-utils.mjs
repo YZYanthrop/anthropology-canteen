@@ -196,6 +196,79 @@ export function sanitizeArticle(value) {
   };
 }
 
+// Validate records before cleaning. A malformed setting or a map entry must
+// not silently become a new default on first read, import or backup rotation.
+// Optional fields and legacy string scholar/keyword entries remain supported.
+const recordValue = x => x !== null && typeof x === "object" && !Array.isArray(x);
+const nonemptyText = x => typeof x === "string" && Boolean(x.trim());
+const texts = list => Array.isArray(list) && list.every(x => typeof x === "string");
+const optionalText = x => x == null || typeof x === "string";
+const optionalFlag = x => x === undefined || typeof x === "boolean";
+
+function validPerson(person) {
+  return nonemptyText(person) || (recordValue(person) && nonemptyText(person.label) &&
+    optionalText(person.followedAt) && optionalText(person.subscriptionId) && optionalText(person.orcid) &&
+    optionalFlag(person.identityNeedsReview) &&
+    ["openAlexIds", "semanticScholarIds", "aliases", "quarantinedOpenAlexIds", "quarantinedSemanticScholarIds",
+      "verifiedWorkDois", "institutions", "institutionalEvidence", "profileUrls", "researchAreas", "mergeEvidence", "sources"]
+      .every(key => person[key] == null || texts(person[key])));
+}
+
+function validStoredArticle(item) {
+  return recordValue(item) && nonemptyText(item.id) && nonemptyText(item.title) &&
+    (item.authors == null || (Array.isArray(item.authors) &&
+      item.authors.every(a => nonemptyText(a) || (recordValue(a) && nonemptyText(a.name))))) &&
+    (item.matches == null || (Array.isArray(item.matches) &&
+      item.matches.every(m => recordValue(m) && ["scholar", "journal", "keyword"].includes(m.kind) &&
+        nonemptyText(m.label) && optionalText(m.subscriptionId) && (m.terms == null || texts(m.terms)))));
+}
+
+function validEntries(map, check) {
+  if (!recordValue(map)) return false;
+  for (const key in map) {
+    if (!key || key === "__proto__" || !check(map[key])) return false;
+  }
+  return true;
+}
+
+export function validateLibraryFields(value) {
+  const { subscriptions, states, translations, articleArchive, scholarProfiles, feed } = value;
+  const invalid = () => { throw new Error("资料字段格式异常，请保留原文件并核对备份。"); };
+  if ("revision" in value && (!Number.isSafeInteger(value.revision) || value.revision < 0)) invalid();
+  if ("subscriptions" in value && !(recordValue(subscriptions) &&
+      Array.isArray(subscriptions.scholar) && subscriptions.scholar.every(validPerson) &&
+      Array.isArray(subscriptions.journal) && subscriptions.journal.every(j => recordValue(j) &&
+        nonemptyText(j.label) && nonemptyText(j.issn) && optionalText(j.followedAt)) &&
+      Array.isArray(subscriptions.keyword) && subscriptions.keyword.every(k => nonemptyText(k) ||
+        (recordValue(k) && nonemptyText(k.root) && optionalText(k.followedAt) &&
+          (k.variants == null || texts(k.variants)))))) invalid();
+  if ("states" in value && !validEntries(states, s => recordValue(s) &&
+      optionalFlag(s.saved) && optionalFlag(s.read) && optionalFlag(s.ignored))) invalid();
+  if (translations != null && !validEntries(translations, text => typeof text === "string")) invalid();
+  if (articleArchive != null && !validEntries(articleArchive, validStoredArticle)) invalid();
+  if (scholarProfiles != null && !validEntries(scholarProfiles, p => recordValue(p) &&
+      recordValue(p.candidate) && validPerson(p.candidate) && optionalFlag(p.complete) &&
+      (p.works == null || (Array.isArray(p.works) && p.works.every(recordValue))))) invalid();
+  if (feed != null && !(recordValue(feed) && Array.isArray(feed.items) && feed.items.every(validStoredArticle) &&
+      (feed.scholars == null || (Array.isArray(feed.scholars) && feed.scholars.every(validPerson))) &&
+      (feed.coverage == null || (Array.isArray(feed.coverage) && feed.coverage.every(recordValue))))) invalid();
+}
+
+export function validateReminderFields(config) {
+  if (config === undefined) return;
+  const schedule = config?.schedule;
+  if (!recordValue(config) || !optionalFlag(config.enabled) ||
+      !["installationId", "credentialRef", "provider", "host", "security", "sender", "recipient",
+        "username", "format", "testedConfigHash", "schedulerPath", "configuredAt"].every(k => optionalText(config[k])) ||
+      (config.port !== undefined && !Number.isInteger(config.port)) ||
+      (schedule !== undefined && !(recordValue(schedule) &&
+        optionalText(schedule.cadence) && optionalText(schedule.time) &&
+        (schedule.weekday === undefined || Number.isInteger(schedule.weekday)) &&
+        (schedule.monthDay === undefined || Number.isInteger(schedule.monthDay))))) {
+    throw new Error("提醒设置字段格式异常，请保留原文件并核对备份。");
+  }
+}
+
 // Validate before normalization. Silently dropping a malformed item would
 // lose either delivery evidence or the user's only copy of the outbox.
 export function validateReminderState(value) {

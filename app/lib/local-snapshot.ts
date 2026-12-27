@@ -278,8 +278,13 @@ function safeArticleStates(value: unknown): Record<string, ArticleState> {
   if (!value || typeof value !== "object") return {};
   const result: Record<string, ArticleState> = {};
   for (const [id, state] of Object.entries(value)) {
-    if (!state || typeof state !== "object") continue;
+    if (!state || typeof state !== "object" || Array.isArray(state)) {
+      throw new Error("Invalid article state");
+    }
     const item = state as Partial<ArticleState>;
+    if ([item.saved, item.read, item.ignored].some(flag => flag !== undefined && typeof flag !== "boolean")) {
+      throw new Error("Invalid article flag");
+    }
     result[id] = {
       saved: Boolean(item.saved),
       read: Boolean(item.read),
@@ -564,13 +569,43 @@ function migrateFeedKeywordMatches(
 function safeLocalData(value: unknown): LocalData {
   if (!value || typeof value !== "object") return defaultLocalData();
   const data = value as Partial<LocalData>;
-  const subscriptions = safeSubscriptions(data.subscriptions);
+  // A legacy browser copy is normalized before PUT. Check the original
+  // values here too, or a coercion can discard evidence and clear its key.
+  const strings = (value: unknown) => value == null ||
+    (Array.isArray(value) && value.every(entry => typeof entry === "string"));
+  const original = data.subscriptions;
+  if (original) {
+    for (const scholar of original.scholar) {
+      if (typeof scholar === "string") continue;
+      if (!scholar || ![scholar.openAlexIds, scholar.semanticScholarIds, scholar.aliases,
+        scholar.quarantinedOpenAlexIds, scholar.quarantinedSemanticScholarIds, scholar.verifiedWorkDois,
+        scholar.institutions, scholar.institutionalEvidence, scholar.profileUrls, scholar.researchAreas,
+        scholar.mergeEvidence, scholar.sources].every(strings) ||
+        (scholar.orcid != null && typeof scholar.orcid !== "string") ||
+        (scholar.identityNeedsReview !== undefined && typeof scholar.identityNeedsReview !== "boolean")) {
+        throw new Error("Invalid scholar identifiers");
+      }
+    }
+    for (const group of original.keyword) {
+      if (typeof group !== "string" && (!group || !strings(group.variants))) throw new Error("Invalid keyword variants");
+    }
+  }
+  const subscriptions = safeSubscriptions(original);
   const states = safeArticleStates(data.states);
   const archive = safeArticleArchive(data.articleArchive);
   const feed = migrateFeedKeywordMatches(
     safeFeed(data.feed),
     subscriptions.keyword,
   );
+  const translations = safeTranslations(data.translations);
+  const kinds = ["journal", "scholar", "keyword"] as const;
+  if (
+    (original && kinds.some(kind => !Array.isArray(original[kind]) ||
+      original[kind].length !== subscriptions[kind].length)) ||
+    (data.states && Object.keys(data.states).length !== Object.keys(states).length) ||
+    (data.translations && Object.keys(data.translations).length !== Object.keys(translations).length) ||
+    (data.feed && (!feed || data.feed.items.length !== feed.items.length))
+  ) throw new Error("Incomplete local data");
   if (feed) feed.items = reuseArchivedArticleIds(feed.items, archive);
   return {
     version: 8,
@@ -586,7 +621,7 @@ function safeLocalData(value: unknown): LocalData {
       feed,
     ),
     feed,
-    translations: safeTranslations(data.translations),
+    translations,
     scholarProfiles: safeScholarProfiles(data.scholarProfiles),
   };
 }
@@ -641,14 +676,6 @@ export function readLegacyBrowserData() {
     const feed = parse(LEGACY_FEED_STORAGE);
     const translations = parse(LEGACY_TRANSLATION_STORAGE);
     const data = safeLocalData({ subscriptions, states, feed, translations });
-    const kinds = ["journal", "scholar", "keyword"] as const;
-    if (
-      (subscriptions && kinds.some((kind) => !Array.isArray(subscriptions[kind]) ||
-        subscriptions[kind].length !== data.subscriptions[kind].length)) ||
-      (states && Object.keys(states).length !== Object.keys(data.states).length) ||
-      (translations && Object.keys(translations).length !== Object.keys(data.translations).length) ||
-      (feed && (!data.feed || data.feed.items.length !== feed.items.length))
-    ) return "invalid" as const;
     return hasStoredLocalData(data) ? { data, snapshot } : null;
   } catch {
     return "invalid" as const;

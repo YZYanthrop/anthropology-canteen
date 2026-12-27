@@ -25,6 +25,10 @@ async function open(data, opts = {}) {
       localStorage.setItem("anthropology-canteen.subscriptions.v1", JSON.stringify(data));
     }, opts.legacy);
   }
+  if (opts.legacyFlags) {
+    await page.addInitScript(value => localStorage.setItem(
+      'anthropology-canteen.article-state.v1', JSON.stringify(value)), opts.legacyFlags);
+  }
   if (opts.legacyState) {
     await page.addInitScript(() => {
       localStorage.setItem('anthropology-canteen.article-state.v1', JSON.stringify({ p1: { saved: true } }));
@@ -77,7 +81,7 @@ async function open(data, opts = {}) {
     if (path === '/api/local-data' && r.method() === 'GET' && opts.readError) {
       const status = opts.readError;
       opts.readError = false;
-      return route.fulfill({ status, json: { message: 'fixture' } });
+      return route.fulfill({ status, json: opts.readBody ?? { message: 'fixture' } });
     }
     if (path === '/api/local-data' && r.method() === 'PATCH' && opts.pauseSave) {
       opts.saving = true;
@@ -1314,4 +1318,40 @@ test('Q03 slow reminder checks show a non-interactive pending state', async () =
   } finally {
     resolve();
   }
+});
+
+for (const kind of ["flag", "identifiers", "variants"]) {
+  test("D08 nested browser import retains the original invalid " + kind, async () => {
+    const d = fixture(0);
+    d.revision = 0;
+    const legacy = fixture(1, 1, 1).subscriptions;
+    const legacyFlags = { p1: { saved: kind === "flag" ? "false" : true } };
+    if (kind === "identifiers") legacy.scholar[0].openAlexIds = "A1";
+    if (kind === "variants") legacy.keyword[0].variants = "fieldwork";
+    const opts = { legacy, legacyFlags };
+    const p = await open(d, opts);
+    assert.equal(opts.writes || 0, 0);
+    assert.deepEqual(await disk(), d);
+    assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.getItem(
+      "anthropology-canteen.article-state.v1"))), legacyFlags);
+    assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.getItem(
+      "anthropology-canteen.subscriptions.v1"))), legacy);
+    assert.ok(await p.getByText(/未能完整读取旧版浏览器资料/).first().isVisible());
+  });
+}
+
+test("D02 nested invalid 200 response cannot unlock editing before a clean reread", async () => {
+  const d = fixture(2);
+  const opts = {
+    slow: Promise.resolve(), readError: 200, readBody: { ...d, states: { p1: { read: "false" } } },
+  };
+  const p = await open(d, opts);
+  const retry = p.getByRole("button", { name: /重新读取|重试读取/ });
+  await until(async () => await retry.isVisible() || await p.locator(".scholar-card").first().isVisible());
+  assert.equal(await p.locator(".scholar-card").count(), 0);
+  assert.equal(opts.writes || 0, 0);
+  assert.deepEqual(await disk(), d);
+  await retry.click();
+  await p.locator(".scholar-card").first().waitFor();
+  assert.equal(await p.locator(".scholar-card").count(), 2);
 });

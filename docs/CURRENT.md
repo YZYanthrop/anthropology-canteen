@@ -21,7 +21,7 @@ Last updated: 2026-12-28
 
 ## Current work
 
-[审计](audits/r1-2026-12-19/README.md)已归档。用户已批准[全部 23 项修复](plans/r1-repair.md)，F 已完成，正在 G 复查和验收。见[进度](work/REPAIR.md)和[交接](handoffs/r1-repair.md)。未授权发布或修改系统任务。
+[审计](audits/r1-2026-12-19/README.md)已归档。用户已批准[全部 23 项修复](plans/r1-repair.md)，G 已完成提醒复审，正在复核导入、兼容与最终回归。见[进度](work/REPAIR.md)和[交接](handoffs/r1-repair.md)。未授权发布或修改系统任务。
 
 ## Previous release
 

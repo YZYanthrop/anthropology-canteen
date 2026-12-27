@@ -737,3 +737,71 @@ for (const scenario of ["reader releases", "reader stays", "target changes"]) {
     }
   });
 }
+
+// Validate before normalizing. A successful import that silently drops an
+// object or coerces "false" to true would corrupt the next saved copy.
+for (const [name, damage] of [
+  ["flag text", d => { d.states.old.saved = "false"; }],
+  ["lost identifiers", d => { d.subscriptions.scholar[0].openAlexIds = "A123"; }],
+  ["empty person", d => { d.subscriptions.scholar.push(null); }],
+  ["journal", d => { d.subscriptions.journal.push({ label: "Test", issn: [] }); }],
+  ["keywords", d => { d.subscriptions.keyword.push({ root: "Test", variants: {} }); }],
+  ["translation", d => { d.translations.old = { text: "invalid" }; }],
+  ["archive", d => { d.articleArchive.old.matches = "unreadable"; }],
+  ["profiles", d => { d.scholarProfiles.A123 = { candidate: { label: "Old" }, works: {} }; }],
+  ["cached work", d => { d.feed = { items: [false], updatedAt: savedAt }; }],
+  ["revision", d => { d.revision = -1; }],
+  ["reminder enabled", (_, s) => { s.reminders.enabled = "false"; }],
+  ["schedule", (_, s) => { s.reminders.schedule = []; }],
+]) {
+  for (const mode of ["automatic", "manual"]) {
+    test("D08 nested " + mode + " import rejects " + name + " before touching either copy", async t => {
+      const f = await fixture(t);
+      const source = await f.sibling();
+      const incoming = sample("old");
+      const options = { version: 3, reminders: { enabled: false } };
+      damage(incoming, options);
+      const settings = "anthropology-canteen-settings.json";
+      await writeFile(join(source, dataName), JSON.stringify(incoming));
+      await writeFile(join(source, settings), JSON.stringify(options));
+      if (mode === "manual") {
+        const previous = JSON.stringify(sample("keep"));
+        const history = JSON.stringify(sample("earlier", 6));
+        await writeFile(f.file, previous);
+        await writeFile(f.backup, history);
+        await assert.rejects(importPortableData({ source, targetRoot: f.root }));
+        assert.equal(await utf8(f.file), previous);
+        assert.equal(await utf8(f.backup), history);
+      } else {
+        await assert.rejects(f.app.readLocalDataFile());
+        await assert.rejects((await f.reload()).readLocalDataFile());
+        await missing(f.file);
+      }
+      await missing(join(f.data, settings));
+      assert.equal(await utf8(join(source, dataName)), JSON.stringify(incoming));
+      assert.equal(await utf8(join(source, settings)), JSON.stringify(options));
+    });
+  }
+}
+
+test("D06 nested malformed sole backup cannot be normalized and rotated", async t => {
+  const f = await fixture(t);
+  const bytes = JSON.stringify({ ...sample(), states: { one: { saved: "false" } } });
+  await writeFile(f.backup, bytes);
+  await assert.rejects(f.app.readLocalDataFile());
+  await assert.rejects(f.app.patchLocalDataFile({ states: {} }));
+  await missing(f.file);
+  assert.equal(await utf8(f.backup), bytes);
+});
+
+test("D07 nested malformed legacy patch cannot silently drop existing maps", async t => {
+  const f = await fixture(t);
+  const bytes = JSON.stringify(sample());
+  await writeFile(f.file, bytes);
+  const request = await f.client();
+  for (const patch of [{ translations: { one: 42 } }, { states: { one: { saved: "false" } } },
+    { subscriptions: { ...sample().subscriptions, scholar: [null] } }]) {
+    assert.equal((await request("PATCH", { patch })).status, 400);
+    assert.equal(await utf8(f.file), bytes);
+  }
+});
