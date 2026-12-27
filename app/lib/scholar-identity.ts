@@ -1,0 +1,62 @@
+export function cleanExternalId(value: unknown, prefix?: RegExp) {
+  if (typeof value !== "string") return "";
+  const id = value.trim().split("/").filter(Boolean).at(-1) || "";
+  return !prefix || prefix.test(id) ? id : "";
+}
+
+export function cleanOrcid(value: unknown) {
+  if (typeof value !== "string") return "";
+  const id = value
+    .trim()
+    .replace(/^https?:\/\/orcid\.org\//i, "")
+    .toUpperCase();
+  return /^\d{4}-\d{4}-\d{4}-[\dX]{4}$/.test(id) ? id : "";
+}
+
+export function normalizeScholarName(value: string) {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .toLowerCase();
+}
+
+type Identifiers = {
+  orcid?: string;
+  openAlexIds?: string[];
+  semanticScholarIds?: string[];
+  externalIds?: { openAlex?: string; semanticScholar?: string; orcid?: string };
+  candidateId?: string;
+  subscriptionId?: string;
+  identityNeedsReview?: boolean;
+};
+
+function providerIds(person: Identifiers) {
+  const openAlex = [...(person.openAlexIds || []), person.externalIds?.openAlex]
+    .map((id) => cleanExternalId(id, /^A\d+$/)).filter(Boolean);
+  const semantic = [...(person.semanticScholarIds || []), person.externalIds?.semanticScholar]
+    .map((id) => id?.trim() || "").filter(Boolean);
+  const orcids = [person.orcid, person.externalIds?.orcid].map(cleanOrcid).filter(Boolean);
+  return { openAlex, semantic, orcids };
+}
+
+// Absence of a conflict is not an identity link. In particular, a user-supplied
+// homepage can be shared by an entire department or a set of search candidates.
+export function compareScholars(left: Identifiers, right: Identifiers) {
+  const a = providerIds(left), b = providerIds(right);
+  if (new Set([...a.orcids, ...b.orcids]).size > 1) return "conflict";
+  if (left.identityNeedsReview || right.identityNeedsReview) return "candidate";
+  if (a.orcids.length && b.orcids.length) return "same";
+  let linked = false;
+  for (const field of ["openAlex", "semantic"] as const) {
+    if (!a[field].length || !b[field].length) continue;
+    if (!a[field].some((id) => b[field].includes(id))) return "conflict";
+    linked = true;
+  }
+  if (linked) return "same";
+  const manual = (person: Identifiers) => [person.subscriptionId, person.candidateId]
+    .find((id) => id?.startsWith("manual:"));
+  const key = manual(left);
+  if (key && key === manual(right)) return "same";
+  return "candidate";
+}

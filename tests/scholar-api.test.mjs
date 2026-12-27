@@ -475,6 +475,7 @@ test("Crossref refresh adds verified anthropology work but rejects a same-name m
         data: [
           {
             authorId: "S-CHERYL-SAFE",
+            externalIds: { ORCID: "0000-0002-1825-0097" },
             name: "C. Mattingly",
             paperCount: 89,
             papers: [
@@ -498,6 +499,7 @@ test("Crossref refresh adds verified anthropology work but rejects a same-name m
               title: ["Surprise and the singular plural"],
               author: [
                 {
+                  ORCID: "https://orcid.org/0000-0002-1825-0097",
                   given: "Cheryl",
                   family: "Mattingly",
                   affiliation: [

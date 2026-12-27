@@ -176,6 +176,12 @@ test("S03 22 matches survive a local file round trip with saved state and transl
   }
 });
 
+test("S03 reminder sanitation preserves 35 terms for every match", () => {
+  const terms = seq(35, i => "term" + i);
+  const saved = utils.sanitizeArticle({ ...many, matches: [{ kind: "keyword", label: "long", subscriptionId: "long", terms }] });
+  assert.deepEqual(saved.matches[0].terms, terms);
+});
+
 test("S03 reminder sanitation preserves every matching subscription", () => {
   const ids = (work) => work.matches.map((entry) => entry.subscriptionId);
   assert.deepEqual(ids(utils.sanitizeArticle(many)), ids(many));

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { journalId } from "../../lib/journal";
 import { searchScholars } from "../../lib/scholar-search";
 
 export const dynamic = "force-dynamic";
@@ -26,9 +27,15 @@ function clean(value: unknown = "") {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
-function isIssn(value: unknown = "") {
-  if (typeof value !== "string") return false;
-  return /^\d{4}-[\dX]{4}$/i.test(value);
+function issn(value: unknown) {
+  const id = journalId(clean(value));
+  return /^\d{4}-\d{3}[\dx]$/.test(id) ? id.toUpperCase() : "";
+}
+
+function edition(values: unknown[], requested: string) {
+  const identifiers = values.map(issn).filter(Boolean);
+  // An explicit print/electronic ISSN takes precedence over the linking ISSN.
+  return requested ? identifiers.find((id) => id === requested) : identifiers[0];
 }
 
 const ANTHROPOLOGY_JOURNALS = [
@@ -141,17 +148,47 @@ const ANTHROPOLOGY_JOURNALS = [
     aliases: ["anthropology and medicine"],
   },
 ];
-const journalSearchCache = new Map<
-  string,
-  { expiresAt: number; results: { label: string; value: string; detail: string }[] }
->();
 
+type JournalResult = { label: string; value: string; detail: string };
+type Index = "OpenAlex" | "Crossref";
+
+const journalSearchCache = new Map<string, { expiresAt: number; request: Promise<JournalResult[]> }>();
+const maxSources = 512;
+const cacheTtl = 15 * 60_000;
+
+// Coalesce equal concurrent searches. Failed indexes are immediately retriable,
+// while a successful peer (even a genuine empty result) keeps its own TTL.
+function fromIndex(index: Index, query: string, search: () => Promise<JournalResult[]>) {
+  if (!/[\p{L}\p{N}]/u.test(query)) return search();
+  const key = index + ":" + query.normalize("NFC").toLowerCase();
+  const entry = journalSearchCache.get(key);
+  journalSearchCache.delete(key);
+  if (entry && entry.expiresAt > Date.now()) {
+    journalSearchCache.set(key, entry);
+    return entry.request;
+  }
+  const next = { expiresAt: Infinity, request: search() };
+  journalSearchCache.set(key, next);
+  if (journalSearchCache.size > maxSources) {
+    const oldest = journalSearchCache.keys().next();
+    if (!oldest.done) journalSearchCache.delete(oldest.value);
+  }
+  next.request.then(
+    () => { next.expiresAt = Date.now() + cacheTtl; },
+    () => {
+      if (journalSearchCache.get(key) === next) journalSearchCache.delete(key);
+    },
+  );
+  return next.request;
+}
+
+// Fuzzy punctuation and accent matching belongs to the local index only.
 function normalizeSearch(value = "") {
   return clean(value)
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/&/g, " and ")
-    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .toLowerCase()
     .trim();
 }
@@ -169,7 +206,7 @@ function tokenVariants(value: string) {
     });
 }
 
-function localJournalResults(query: string) {
+function localJournalResults(query: string, requested: string) {
   const normalizedQuery = normalizeSearch(query);
   const queryTokens = tokenVariants(query);
   if (!normalizedQuery || queryTokens.length === 0) return [];
@@ -181,7 +218,8 @@ function localJournalResults(query: string) {
     const corpusTokens = new Set(tokenVariants(corpus));
     let score = Number.POSITIVE_INFINITY;
 
-    if (normalizedCandidates.includes(normalizedQuery)) score = 0;
+    if (requested) score = requested === journal.issn ? 0 : Number.POSITIVE_INFINITY;
+    else if (normalizedCandidates.includes(normalizedQuery)) score = 0;
     else if (normalizedCandidates.some((candidate) => candidate.startsWith(normalizedQuery))) {
       score = 1;
     } else if (queryTokens.every((token) => corpusTokens.has(token))) {
@@ -201,72 +239,115 @@ function localJournalResults(query: string) {
     }));
 }
 
-function mergeResults<T extends { value: string; label: string }>(
-  preferred: T[],
-  additional: T[],
-  limit = 12,
-) {
-  const seen = new Set<string>();
-  const merged: T[] = [];
-  for (const item of [...preferred, ...additional]) {
-    const key = item.value.toLowerCase() || item.label.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(item);
-  }
-  return merged.slice(0, limit);
-}
-
-async function openAlex<T>(url: URL): Promise<T> {
-  const apiKey =
-    typeof process !== "undefined"
-      ? clean(process.env.OPENALEX_API_KEY).slice(0, 240)
-      : "";
-  if (apiKey) url.searchParams.set("api_key", apiKey);
+async function fetchIndex(url: URL) {
   const response = await fetch(url, {
     headers: {
       accept: "application/json",
       "user-agent": "AnthropologyCanteen/1.3.4",
     },
+    cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) throw new Error(`OpenAlex ${response.status}`);
-  return response.json() as Promise<T>;
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("Journal index HTTP " + response.status);
+  }
+  return response.json();
 }
 
-async function crossrefJournals(query: string) {
+async function openAlexJournals(query: string, requested: string): Promise<JournalResult[]> {
+  const url = new URL("https://api.openalex.org/sources");
+  url.searchParams.set("search", query);
+  url.searchParams.set("filter", "type:journal");
+  url.searchParams.set("per-page", "20");
+  const apiKey = typeof process !== "undefined"
+    ? clean(process.env.OPENALEX_API_KEY).slice(0, 240)
+    : "";
+  if (apiKey) url.searchParams.set("api_key", apiKey);
+  const data = await fetchIndex(url) as { results?: OpenAlexSource[] };
+  if (!Array.isArray(data?.results)) throw new Error("Incomplete OpenAlex response");
+  return data.results.flatMap((item) => {
+    const label = clean(item?.display_name);
+    const value = edition([item?.issn_l, ...(Array.isArray(item?.issn) ? item.issn : [])], requested);
+    if (!label || !value) return [];
+    const detail = [
+      clean(item.host_organization_name),
+      "OpenAlex 期刊索引",
+      typeof item.works_count === "number"
+        ? `约 ${item.works_count.toLocaleString("zh-CN")} 条成果`
+        : "",
+    ].filter(Boolean).join(" · ");
+    return [{ label, value, detail }];
+  }).slice(0, 20);
+}
+
+async function crossrefJournals(query: string, requested: string): Promise<JournalResult[]> {
   const url = new URL("https://api.crossref.org/journals");
   url.searchParams.set("query", query);
   url.searchParams.set("rows", "20");
-  const response = await fetch(url, {
-    headers: {
-      accept: "application/json",
-      "user-agent": "AnthropologyCanteen/1.3.4",
-    },
-    signal: AbortSignal.timeout(10_000),
+  const data = await fetchIndex(url) as { message?: { items?: CrossrefJournal[] } };
+  if (!Array.isArray(data?.message?.items)) throw new Error("Incomplete Crossref response");
+  return data.message.items.flatMap((item) => {
+    const label = clean(item?.title);
+    const value = edition(Array.isArray(item?.ISSN) ? item.ISSN : [], requested);
+    if (!label || !value) return [];
+    const detail = [
+      clean(item.publisher),
+      "Crossref 期刊库",
+      item.counts?.total_doaj
+        ? `约 ${item.counts.total_doaj.toLocaleString("zh-CN")} 条开放记录`
+        : "",
+    ].filter(Boolean).join(" · ");
+    return [{ label, value, detail }];
+  }).slice(0, 20);
+}
+
+async function searchJournals(input: string) {
+  const requested = issn(input);
+  const query = requested || input;
+  const curated = localJournalResults(query, requested);
+  if (curated.length) {
+    return NextResponse.json({ results: curated.slice(0, 12) }, {
+      headers: {
+        "cache-control": "public, max-age=3600",
+        "x-anthropology-canteen-source": "local-journal-index",
+      },
+    });
+  }
+
+  const indexes = [
+    { name: "OpenAlex", search: openAlexJournals },
+    { name: "Crossref", search: crossrefJournals },
+  ] as const;
+  const responses = await Promise.allSettled(indexes.map(({ name, search }) =>
+    fromIndex(name, query, () => search(query, requested)),
+  ));
+  const byIssn = new Map<string, JournalResult>();
+  const unavailable: Index[] = [];
+  for (const [index, response] of responses.entries()) {
+    if (response.status === "rejected") {
+      unavailable.push(indexes[index].name);
+      continue;
+    }
+    for (const item of response.value) {
+      if (!byIssn.has(item.value)) byIssn.set(item.value, item);
+    }
+  }
+  const results = [...byIssn.values()].slice(0, 12);
+  const failed = unavailable.length === indexes.length;
+  const warning = failed
+    ? "暂时无法连接 OpenAlex 和 Crossref 期刊索引，请稍后重试。"
+    : unavailable.length
+      ? unavailable[0] + " 暂时无法查询，期刊结果可能不完整。请稍后重试。"
+      : undefined;
+  return NextResponse.json({
+    results,
+    warnings: warning ? [warning] : [],
+    message: warning || (results.length ? undefined : "暂时没有找到期刊结果，请换一种写法。"),
+  }, {
+    status: failed ? 502 : 200,
+    headers: { "cache-control": "no-store" },
   });
-  if (!response.ok) throw new Error(`Crossref ${response.status}`);
-  const data = (await response.json()) as {
-    message?: { items?: CrossrefJournal[] };
-  };
-  return (data.message?.items || [])
-    .map((item) => {
-      const issn = (item.ISSN || []).find(isIssn) || "";
-      return {
-        label: clean(item.title),
-        value: issn,
-        detail: [
-          clean(item.publisher),
-          "Crossref 期刊库",
-          item.counts?.total_doaj
-            ? `约 ${item.counts.total_doaj.toLocaleString("zh-CN")} 条开放记录`
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      };
-    })
-    .filter((item) => item.label && item.value);
 }
 
 export async function GET(request: NextRequest) {
@@ -277,68 +358,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    if (kind === "journal") {
-      const curated = localJournalResults(query);
-      if (curated.length) {
-        return NextResponse.json(
-          { results: curated.slice(0, 12) },
-          {
-            headers: {
-              "cache-control": "public, max-age=3600",
-              "x-anthropology-canteen-source": "local-journal-index",
-            },
-          },
-        );
-      }
-      const cacheKey = normalizeSearch(query);
-      const cached = journalSearchCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        return NextResponse.json(
-          { results: cached.results },
-          { headers: { "cache-control": "public, max-age=900" } },
-        );
-      }
-      const url = new URL("https://api.openalex.org/sources");
-      url.searchParams.set("search", query);
-      url.searchParams.set("filter", "type:journal");
-      url.searchParams.set("per-page", "20");
-      const [openAlexResult, crossrefResult] = await Promise.allSettled([
-        openAlex<{ results?: OpenAlexSource[] }>(url),
-        crossrefJournals(query),
-      ]);
-      const indexed =
-        openAlexResult.status === "fulfilled"
-          ? (openAlexResult.value.results || [])
-              .map((item) => ({
-                label: clean(item.display_name),
-                value: clean(item.issn_l || item.issn?.[0]),
-                detail: [
-                  clean(item.host_organization_name),
-                  "OpenAlex 期刊索引",
-                  typeof item.works_count === "number"
-                    ? `约 ${item.works_count.toLocaleString("zh-CN")} 条成果`
-                    : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · "),
-              }))
-              .filter((item) => item.label && item.value)
-          : [];
-      const crossref =
-        crossrefResult.status === "fulfilled" ? crossrefResult.value : [];
-      const results = mergeResults(mergeResults(curated, indexed, 20), crossref);
-      journalSearchCache.set(cacheKey, {
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        results,
-      });
-      return NextResponse.json({
-        results,
-        message:
-          results.length === 0
-            ? "暂时没有找到期刊结果，请换一种写法。"
-            : undefined,
-      });
-    }
+    if (kind === "journal") return await searchJournals(query);
 
     const mode =
       request.nextUrl.searchParams.get("mode") === "work" ? "work" : "name";

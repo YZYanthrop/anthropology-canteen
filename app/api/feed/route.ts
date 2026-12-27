@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { articleDoi, consolidateArticles, type Article, type ArticleAuthor, type Match } from "../../lib/article-merge";
 import { journalId } from "../../lib/journal";
 import {
   createFeedReader, DeferredProvider, type FeedProvider, type FeedReader,
@@ -9,22 +10,13 @@ import {
 } from "../../lib/scholar-search";
 import {
   comparePublicationDates,
-  morePrecisePublicationDate,
   normalizePublicationDate,
   publicationDateFromParts,
   publicationDateFromValue,
-  type PublicationPrecision,
 } from "../../lib/publication-date";
 
 export const dynamic = "force-dynamic";
 
-type MatchKind = "journal" | "scholar" | "keyword";
-type Match = {
-  kind: MatchKind;
-  label: string;
-  subscriptionId?: string;
-  terms?: string[];
-};
 type Journal = { label: string; issn: string; followedAt?: string };
 type KeywordGroup = { root: string; variants: string[] };
 type Scholar = {
@@ -108,34 +100,12 @@ type CrossrefWork = {
   created?: { "date-time"?: string };
 };
 
-type Article = {
-  id: string;
-  doi?: string;
-  title: string;
-  authors: ArticleAuthor[];
-  venue: string;
-  publisher?: string;
-  publishedAt: string;
-  publishedPrecision?: PublicationPrecision;
-  type: string;
-  url: string;
-  abstract?: string;
-  keywords?: string[];
-  matches: Match[];
-};
-
-type ArticleAuthor = {
-  name: string;
-  openAlexId?: string;
-  semanticScholarId?: string;
-  orcid?: string;
-};
-
 type ProviderCoverage = {
   provider: FeedProvider;
   status: "success" | "failed";
 };
 type SubscriptionFetchResult = {
+  identityWarning?: boolean;
   items: Article[];
   providers: ProviderCoverage[];
   status: "success" | "partial" | "failed" | "unchecked";
@@ -155,7 +125,7 @@ type SemanticScholarPaper = {
   authors?: {
     authorId?: string;
     name?: string;
-    externalIds?: { ORCID?: string };
+    externalIds?: { ORCID?: string | string[] };
   }[];
 };
 
@@ -541,9 +511,9 @@ function typeLabel(value = "") {
 function toArticle(work: OpenAlexWork, match: Match): Article | null {
   const title = normalizeText(work.title || work.display_name);
   if (!title) return null;
-  const doi = work.doi?.replace(/^https?:\/\/doi\.org\//i, "").toLowerCase();
+  const doi = articleDoi(work.doi);
   const url =
-    work.doi ||
+    (doi && `https://doi.org/${doi}`) ||
     work.primary_location?.landing_page_url ||
     work.id ||
     "https://openalex.org";
@@ -561,18 +531,14 @@ function toArticle(work: OpenAlexWork, match: Match): Article | null {
     work.publication_year,
   );
   return {
-    id: doi || work.id || title.toLowerCase(),
+    id: doi || work.id || "",
     doi,
     title,
-    authors: (work.authorships || []).flatMap((item): ArticleAuthor[] => {
-        const name = normalizeText(item.author?.display_name);
-        if (!name) return [];
-        return [{
-          name,
-          openAlexId: openAlexId(item.author?.id) || undefined,
-          orcid: orcidId(item.author?.orcid) || undefined,
-        }];
-      }),
+    authors: (work.authorships || []).map((item): ArticleAuthor => ({
+      name: normalizeText(item.author?.display_name),
+      openAlexId: openAlexId(item.author?.id) || undefined,
+      orcid: orcidId(item.author?.orcid) || undefined,
+    })),
     venue:
       normalizeText(work.primary_location?.source?.display_name) || match.label,
     ...publication,
@@ -597,33 +563,38 @@ async function fetchWorks(read: FeedReader, url: URL, match: Match) {
     .filter((item): item is Article => Boolean(item));
 }
 
+// A provider can give more than one ORCID on one byline. Keep both for
+// validation only. Do not turn one author into two or select the first ID.
+type ProviderAuthor = ArticleAuthor & { conflictingOrcids?: string[] };
+
+function semanticAuthor(author: NonNullable<SemanticScholarPaper["authors"]>[number]): ProviderAuthor {
+  const raw = author.externalIds?.ORCID;
+  const ids = [...new Set((Array.isArray(raw) ? raw : [raw]).map(orcidId).filter(Boolean))];
+  return {
+    name: normalizeText(author.name),
+    semanticScholarId: clean(author.authorId, 160) || undefined,
+    orcid: ids.length === 1 ? ids[0] : undefined,
+    conflictingOrcids: ids.length > 1 ? ids : undefined,
+  };
+}
+
 function semanticScholarArticle(
   paper: SemanticScholarPaper,
   match: Match,
 ): Article | null {
   const title = normalizeText(paper.title);
   if (!title) return null;
-  const doi = clean(paper.externalIds?.DOI, 300)
-    .replace(/^https?:\/\/doi\.org\//i, "")
-    .toLowerCase() || undefined;
+  const doi = articleDoi(paper.externalIds?.DOI);
   const paperId = clean(paper.paperId, 220);
   const publication = publicationDateFromValue(
     clean(paper.publicationDate, 40),
     paper.year,
   );
   return {
-    id: doi || paperId || title.toLowerCase(),
+    id: doi || paperId,
     doi,
     title,
-    authors: (paper.authors || []).flatMap((author): ArticleAuthor[] => {
-        const name = normalizeText(author.name);
-        if (!name) return [];
-        return [{
-          name,
-          semanticScholarId: clean(author.authorId, 160) || undefined,
-          orcid: orcidId(author.externalIds?.ORCID) || undefined,
-        }];
-      }),
+    authors: (paper.authors || []).map(semanticAuthor),
     venue: normalizeText(paper.venue) || match.label,
     ...publication,
     type: typeLabel(paper.publicationTypes?.[0]?.toLowerCase()),
@@ -653,11 +624,18 @@ async function fetchSemanticScholarWorks(
     `https://api.semanticscholar.org/graph/v1/author/${encodeURIComponent(semanticId)}/papers`,
   );
   url.searchParams.set("limit", String(Math.min(limit, 100)));
-  url.searchParams.set(
-    "fields",
-    "title,abstract,year,publicationDate,venue,url,publicationTypes,externalIds,fieldsOfStudy,authors.authorId,authors.name",
-  );
-  const papers = await read<SemanticScholarPaper>("semanticScholar", url);
+  const fields = "title,abstract,year,publicationDate,venue,url,publicationTypes,externalIds,fieldsOfStudy";
+  url.searchParams.set("fields", fields + ",authors.authorId,authors.name,authors.externalIds");
+  let papers: SemanticScholarPaper[];
+  try {
+    papers = await read<SemanticScholarPaper>("semanticScholar", url);
+  } catch (error) {
+    // Some deployments only expose basic bylines on this endpoint. Do
+    // not retry a rate limit, timeout or server error as a field rejection.
+    if (!(error instanceof Error && "status" in error && (error.status === 400 || error.status === 422))) throw error;
+    url.searchParams.set("fields", fields + ",authors");
+    papers = await read<SemanticScholarPaper>("semanticScholar", url);
+  }
   const match: Match = {
     kind: "scholar",
     label: scholar.label,
@@ -679,19 +657,15 @@ function crossrefDate(work: CrossrefWork) {
 function crossrefArticle(work: CrossrefWork, match: Match): Article | null {
   const title = normalizeText(work.title?.[0]);
   if (!title) return null;
-  const doi = clean(work.DOI, 300).toLowerCase() || undefined;
-  const authors = (work.author || []).flatMap((author): ArticleAuthor[] => {
-      const name = normalizeText(
-        author.name || [author.given, author.family].filter(Boolean).join(" "),
-      );
-      if (!name) return [];
-      return [{
-        name,
-        orcid: orcidId(author.ORCID) || undefined,
-      }];
-    });
+  const doi = articleDoi(work.DOI);
+  const authors = (work.author || []).map((author): ArticleAuthor => ({
+    name: normalizeText(
+      author.name || [author.given, author.family].filter(Boolean).join(" "),
+    ),
+    orcid: orcidId(author.ORCID) || undefined,
+  }));
   return {
-    id: doi || clean(work.URL, 800) || title.toLowerCase(),
+    id: doi || clean(work.URL, 800),
     doi,
     title,
     authors,
@@ -734,63 +708,6 @@ async function fetchCrossrefJournalWorks(
     .filter((item): item is Article => Boolean(item));
 }
 
-function crossrefAuthorName(
-  author: NonNullable<CrossrefWork["author"]>[number],
-) {
-  return normalizeText(
-    author.name || [author.given, author.family].filter(Boolean).join(" "),
-  );
-}
-
-function crossrefWorkMatchesScholar(
-  work: CrossrefWork,
-  scholar: Scholar,
-) {
-  const names = [scholar.label, ...(scholar.aliases || [])]
-    .map(normalizedPersonName)
-    .filter(Boolean);
-  const seedDois = new Set(
-    (scholar.verifiedWorkDois || []).map((doi) =>
-      clean(doi, 300)
-        .replace(/^https?:\/\/doi\.org\//i, "")
-        .toLowerCase(),
-    ),
-  );
-  const doi = clean(work.DOI, 300).toLowerCase();
-  const institutions = (scholar.institutions || [scholar.institution])
-    .map(normalizedEvidenceText)
-    .filter(
-      (item) =>
-        item &&
-        !["单位待确认", "未收录单位", "作品未收录单位"].some(
-          (placeholder) => normalizedEvidenceText(placeholder) === item,
-        ),
-    );
-  return (work.author || []).some((author) => {
-    const authorName = crossrefAuthorName(author);
-    const canonical = normalizedPersonName(authorName);
-    if (!canonical || !names.includes(canonical)) return false;
-    const authorOrcid = orcidId(author.ORCID);
-    if (scholar.orcid && authorOrcid) return scholar.orcid === authorOrcid;
-    if (doi && seedDois.has(doi)) return true;
-    const affiliations = (author.affiliation || [])
-      .map((item) => normalizedEvidenceText(item.name))
-      .filter(Boolean);
-    if (
-      institutions.some((institution) =>
-        affiliations.some(
-          (affiliation) =>
-            affiliation.includes(institution) ||
-            institution.includes(affiliation),
-        ),
-      )
-    ) {
-      return true;
-    }
-    return false;
-  });
-}
-
 async function fetchCrossrefScholarWorks(
   read: FeedReader,
   scholar: Scholar,
@@ -808,7 +725,9 @@ async function fetchCrossrefScholarWorks(
     subscriptionId: scholar.subscriptionId,
   };
   return works
-    .filter((work) => crossrefWorkMatchesScholar(work, scholar))
+    // An author-name search returns namesakes. Neither a shared paper nor
+    // an affiliation proves which author's work this is.
+    .filter((work) => scholar.orcid && work.author?.some((author) => orcidId(author.ORCID) === scholar.orcid))
     .map((work) => crossrefArticle(work, match))
     .filter((article): article is Article => Boolean(article));
 }
@@ -867,7 +786,39 @@ function fetchJournalWorks(
   ]);
 }
 
-function fetchScholarWorks(
+function reportedOrcids(author: ProviderAuthor) {
+  return author.conflictingOrcids || (author.orcid ? [author.orcid] : []);
+}
+
+function verifiedProviderArticles(articles: Article[], scholar: Scholar) {
+  const reported = new Set<string>();
+  const verified = articles.filter((article) => {
+    // Omitted bylines are compatible with an ID-scoped lookup. An explicit
+    // ID mismatch is not. Never treat unrelated coauthors as the subscriber.
+    const identified = article.authors.filter((author) => author.openAlexId || author.semanticScholarId);
+    const linked = identified.filter((author) => (
+      (author.openAlexId && scholar.openAlexIds.includes(author.openAlexId) &&
+        !scholar.quarantinedOpenAlexIds?.includes(author.openAlexId)) ||
+      (author.semanticScholarId && scholar.semanticScholarIds?.includes(author.semanticScholarId) &&
+        !scholar.quarantinedSemanticScholarIds?.includes(author.semanticScholarId))
+    ));
+    if (identified.length && !linked.length) return false;
+    if (linked.length || article.authors.length === 1) {
+      const orcids = (linked.length ? linked : article.authors).flatMap(reportedOrcids);
+      if (scholar.orcid) return orcids.every((id) => id === scholar.orcid);
+      for (const id of orcids) reported.add(id);
+      return true;
+    }
+    if (!scholar.orcid) return true;
+    const listed = article.authors.filter((author) => reportedOrcids(author).length);
+    return !listed.length || listed.some((author) => author.orcid === scholar.orcid);
+  });
+  // Without an existing anchor, either side of a contradiction could be
+  // the wrong person. Isolate this subscription before merging by DOI.
+  return reported.size > 1 ? [] : verified;
+}
+
+async function fetchScholarWorks(
   read: FeedReader,
   scholar: Scholar,
   limit: number,
@@ -894,13 +845,20 @@ function fetchScholarWorks(
       run: () => fetchSemanticScholarWorks(read, scholar, id, limit),
     });
   }
-  if (!tasks.length) {
+  const byName = !tasks.length;
+  if (byName) {
     tasks.push({
       provider: "crossref",
       run: () => fetchCrossrefScholarWorks(read, scholar, limit),
     });
   }
-  return runProviders(tasks);
+  const result = await runProviders(tasks);
+  const items = byName ? result.items : verifiedProviderArticles(result.items, scholar);
+  if ((byName && !scholar.orcid) || items.length !== result.items.length) {
+    result.identityWarning = true;
+    if (result.status === "success") result.status = "partial";
+  }
+  return { ...result, items };
 }
 
 async function runTasks<T>(
@@ -1342,86 +1300,12 @@ function keywordMatches(text: string, keyword: string) {
   }
 }
 
-function mergeArticles(
-  groups: Article[][],
+function annotateAndSort(
+  articles: Article[],
   keywords: KeywordGroup[],
-  limit = 100,
+  limit: number,
 ) {
-  const merged = new Map<string, Article>();
-  for (const group of groups) {
-    for (const article of group) {
-      const doi = clean(article.doi, 300)
-        .replace(/^https?:\/\/doi\.org\//i, "")
-        .toLowerCase();
-      const normalizedTitle = normalizeText(article.title)
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}]+/gu, " ")
-        .trim();
-      const firstAuthor = normalizeText(article.authors[0]?.name)
-        .toLowerCase()
-        .replace(/\s+/g, " ")
-        .trim();
-      const year = clean(article.publishedAt, 20).slice(0, 4);
-      const identityKey = doi
-        ? `doi:${doi}`
-        : `${normalizedTitle}|${year}|${firstAuthor}`;
-      const current = merged.get(identityKey);
-      if (!current) {
-        merged.set(identityKey, article);
-        continue;
-      }
-      const matches = [...current.matches];
-      for (const match of article.matches) {
-        if (
-          !matches.some(
-            (candidate) =>
-              candidate.kind === match.kind &&
-              (candidate.subscriptionId || candidate.label) ===
-                (match.subscriptionId || match.label),
-          )
-        ) {
-          matches.push(match);
-        }
-      }
-      const publication = morePrecisePublicationDate(
-        normalizePublicationDate(
-          current.publishedAt,
-          current.publishedPrecision,
-        ),
-        normalizePublicationDate(
-          article.publishedAt,
-          article.publishedPrecision,
-        ),
-      );
-      merged.set(identityKey, {
-        ...current,
-        ...publication,
-        abstract: current.abstract || article.abstract,
-        authors: [...current.authors, ...article.authors].filter(
-          (author, index, all) =>
-            all.findIndex(
-              (candidate) =>
-                (author.orcid &&
-                  candidate.orcid === author.orcid) ||
-                (author.openAlexId &&
-                  candidate.openAlexId === author.openAlexId) ||
-                (author.semanticScholarId &&
-                  candidate.semanticScholarId === author.semanticScholarId) ||
-                (!author.orcid &&
-                  !author.openAlexId &&
-                  !author.semanticScholarId &&
-                  candidate.name.toLowerCase() === author.name.toLowerCase()),
-            ) === index,
-        ),
-        keywords: [...(current.keywords || []), ...(article.keywords || [])]
-          .filter((item, index, all) => all.indexOf(item) === index)
-          .slice(0, 18),
-        matches,
-      });
-    }
-  }
-
-  return [...merged.values()]
+  return articles
     .filter((article) => new Date(article.publishedAt).getUTCFullYear() > 1900)
     .map((article) => {
       const searchable = [
@@ -1437,7 +1321,7 @@ function mergeArticles(
             keywordMatches(searchable, variant),
           ) &&
           !matches.some(
-            (match) => match.kind === "keyword" && match.label === label,
+            (match) => match.kind === "keyword" && match.subscriptionId === keyword.root,
           )
         ) {
           matches.push({
@@ -1448,7 +1332,10 @@ function mergeArticles(
           });
         }
       }
-      return { ...article, matches };
+      // Check and combine provider IDs before dropping unnamed rows from the UI.
+      const authors = article.authors.filter((author) => author.name)
+        .map(({ name, openAlexId, semanticScholarId, orcid }) => ({ name, openAlexId, semanticScholarId, orcid }));
+      return { ...article, authors, matches };
     })
     .sort((a, b) => comparePublicationDates(
       { ...normalizePublicationDate(a.publishedAt, a.publishedPrecision), id: a.id },
@@ -1514,6 +1401,7 @@ async function buildFeed(
   let failed = 0;
   let partial = 0;
   let unchecked = invalid;
+  let identityWarning = false;
   // Batch boundaries limit queued closures and preserve request order. Failed
   // providers and long cooldowns do not short-circuit later subscriptions.
   const batchSize = 32;
@@ -1529,6 +1417,7 @@ async function buildFeed(
       const { kind, subscriptionId, label } = batch[index];
       const { items, status, providers } = result.value;
       groups.push(items);
+      if (result.value.identityWarning) identityWarning = true;
       coverage.push({ kind, subscriptionId, label, status, providers });
       if (status === "failed") failed++;
       if (status === "partial") partial++;
@@ -1538,13 +1427,16 @@ async function buildFeed(
     const curated = curatedWorks(scholar);
     if (curated.length) groups.push(curated);
   }
+  const { articles, dateConflict } = await consolidateArticles(groups);
   const warnings: string[] = [];
+  if (identityWarning) warnings.push("部分学者身份缺少可靠标识或存在冲突，未归入无法确认的成果。");
+  if (dateConflict) warnings.push("部分来源的发表日期不一致，已优先采用更精确的日期，精度相同时取较早日期。");
   if (failed + partial) warnings.push(`${failed + partial} 个关注项的数据来源未完整返回。`);
   if (unchecked) warnings.push(`${unchecked} 个关注项未检查，请核对资料或稍后重试。`);
   const unavailable = (tasks.length > 0 || invalid > 0) && failed === coverage.length;
   return NextResponse.json(
     {
-      items: mergeArticles(groups, subscriptions.keyword, reminder ? Infinity : target ? 180 : 120),
+      items: annotateAndSort(articles, subscriptions.keyword, reminder ? Infinity : target ? 180 : 120),
       updatedAt: new Date().toISOString(),
       source: unavailable ? "fallback" : "live",
       historyScholar,

@@ -507,9 +507,7 @@ function cleanSubscriptions(
 
 function cleanMatches(value) {
   return Array.isArray(value)
-    ? value
-        .slice(0, 20)
-        .map((item) => {
+    ? value.map((item) => {
           const kind = item?.kind;
           const label = clean(item?.label, 180);
           if (!["journal", "scholar", "keyword"].includes(kind) || !label) {
@@ -546,7 +544,6 @@ function cleanArticle(value) {
     title,
     authors: Array.isArray(value?.authors)
       ? value.authors
-          .slice(0, 40)
           .map((item) => {
             const candidate =
               typeof item === "string" ? { name: item } : item;

@@ -122,7 +122,7 @@ type SemanticScholarAuthor = {
   paperCount?: number;
   hIndex?: number;
   url?: string;
-  externalIds?: { ORCID?: string };
+  externalIds?: { ORCID?: string | string[] };
   papers?: SemanticScholarPaper[];
 };
 
@@ -474,12 +474,16 @@ function scholarWorkFromCrossref(work: CrossrefWork): ScholarWork | null {
   };
 }
 
-async function fetchJson<T>(url: URL, source: string): Promise<T> {
+async function fetchJson<T>(url: URL, source: string, attempted?: Set<string>): Promise<T> {
   addOpenAlexApiKey(url);
   const key = url.toString();
   const cached = responseCache.get(key);
   if (cached?.value && cached.expiresAt > Date.now()) {
     return cached.value as T;
+  }
+  if (attempted) {
+    const query = ["search", "q", "query", "query.author"].map(key => url.searchParams.get(key)).find(Boolean);
+    if (query) attempted.add(query);
   }
   if (cached?.pending) return cached.pending as Promise<T>;
   const pending = (async () => {
@@ -629,13 +633,20 @@ function openAlexCandidate(author: OpenAlexAuthor): ScholarCandidate | null {
   return candidate;
 }
 
+function semanticOrcids(author: SemanticScholarAuthor) {
+  const ids = author.externalIds?.ORCID;
+  return unique((Array.isArray(ids) ? ids : [ids]).map(normalizeOrcid));
+}
+
 function semanticCandidate(author: SemanticScholarAuthor): ScholarCandidate | null {
+  const orcids = semanticOrcids(author);
+  if (orcids.length > 1) return null;
   const label = canonicalDisplayName(author.name);
   const semanticScholar = clean(author.authorId, 160);
   if (!label || !semanticScholar) return null;
   const candidate = emptyCandidate(label, "Semantic Scholar", {
     semanticScholar,
-    orcid: author.externalIds?.ORCID,
+    orcid: orcids[0],
   });
   candidate.aliases = unique(author.aliases || []).filter(
     (item) => normalizeName(item) !== normalizeName(label),
@@ -699,14 +710,15 @@ function crossrefCandidates(
   institutionQueries: string[],
   topicQueries: string[],
   workMode: boolean,
+  acceptAuthor?: (work: CrossrefWork, author: CrossrefAuthor) => boolean,
 ) {
   const candidates = new Map<string, ScholarCandidate>();
-  for (const work of works) {
+  for (const [workIndex, work] of works.entries()) {
     const representative = scholarWorkFromCrossref(work);
     if (!representative) continue;
-    for (const author of work.author || []) {
+    for (const [position, author] of (work.author || []).entries()) {
       const label = crossrefAuthorName(author);
-      if (!label) continue;
+      if (!label || (acceptAuthor && !acceptAuthor(work, author))) continue;
       if (
         !workMode &&
         Math.max(...queries.map((query) => nameSimilarity(label, query)), 0) <
@@ -719,13 +731,16 @@ function crossrefCandidates(
       const authorInstitutions = (author.affiliation || [])
         .map((item) => clean(item.name))
         .filter(Boolean);
-      const key = orcid
-        ? `crossref:${canonicalName}:orcid:${orcid}`
-        : `crossref:${canonicalName}:${representative.doi || representative.id}`;
+      // Without an ORCID, keep each author occurrence separate, including
+      // two namesakes on the same paper. A DOI identifies the work alone.
+      const source = representative.doi || work.URL || workIndex + ":" + representative.id;
+      const key = orcid ? "orcid:" + orcid : "crossref:" + position + ":" + source + ":" + canonicalName;
       let candidate = candidates.get(key);
       if (!candidate) {
         candidate = emptyCandidate(label, "Crossref", { orcid });
         candidate.candidateId = key;
+        candidate.value = key;
+        if (!orcid) candidate.identityWarnings = ["作品署名缺少稳定作者标识，暂不自动绑定其他档案。"];
         candidate.institutions = unique(authorInstitutions);
         candidate.institution =
           candidate.institutions[0] || "Crossref 未收录单位";
@@ -807,6 +822,7 @@ function hasAnthropologyIdentityEvidence(
 async function supplementSemanticCandidateFromCrossref(
   candidate: ScholarCandidate,
   fullName: string,
+  attempted?: Set<string>,
 ) {
   const name = canonicalDisplayName(fullName);
   if (normalizeName(name).split(/\s+/).filter(Boolean).length < 2) {
@@ -818,36 +834,16 @@ async function supplementSemanticCandidateFromCrossref(
     url.searchParams.set("rows", "100");
     const data = await fetchJson<{
       message?: { items?: CrossrefWork[] };
-    }>(url, "Crossref");
+    }>(url, "Crossref", attempted);
     const knownDois = new Set(candidateDois(candidate));
     const accepted = (data.message?.items || []).flatMap((work) => {
-      const matchingAuthor = (work.author || []).find((author) =>
-        crossrefAuthorMatchesName(author, name),
-      );
-      if (!matchingAuthor) return [];
-      const doi = normalizeDoi(work.DOI);
-      const authorOrcid = normalizeOrcid(matchingAuthor.ORCID);
-      const affiliations = (matchingAuthor.affiliation || [])
-        .map((item) => clean(item.name))
-        .filter(Boolean);
-      const verifiedByDoi = Boolean(doi && knownDois.has(doi));
-      const verifiedByOrcid = Boolean(
-        candidate.orcid && authorOrcid === candidate.orcid,
-      );
-      const verifiedByInstitution = candidate.institutions.some(
-        (institution) =>
-          affiliations.some((affiliation) =>
-            institutionMatchesAny(affiliation, [institution]),
-          ),
-      );
-      if (
-        !verifiedByDoi &&
-        !verifiedByOrcid &&
-        !verifiedByInstitution &&
-        !hasAnthropologyIdentityEvidence(work, matchingAuthor)
-      ) {
-        return [];
-      }
+      const authors = (work.author || []).filter(author => crossrefAuthorMatchesName(author, name));
+      const identified = candidate.orcid && authors.some(author => normalizeOrcid(author.ORCID) === candidate.orcid);
+      // A DOI already attached to this profile can refresh its metadata but
+      // cannot identify an author or override contradictory authorship.
+      const alreadyKnown = authors.length === 1 && !normalizeOrcid(authors[0].ORCID) &&
+        knownDois.has(normalizeDoi(work.DOI));
+      if (!identified && !alreadyKnown) return [];
       const normalized = scholarWorkFromCrossref(work);
       return normalized ? [normalized] : [];
     });
@@ -875,6 +871,7 @@ async function supplementSemanticCandidateFromCrossref(
 
 async function crossrefNameFallback(
   name: string,
+  attempted: Set<string>,
   institutionQueries: string[],
   topicQueries: string[],
 ) {
@@ -887,92 +884,25 @@ async function crossrefNameFallback(
   url.searchParams.set("rows", "100");
   const data = await fetchJson<{
     message?: { items?: CrossrefWork[] };
-  }>(url, "Crossref");
-  const accepted: Array<{
-    work: CrossrefWork;
-    author: CrossrefAuthor;
-  }> = [];
-  for (const work of data.message?.items || []) {
-    const matchingAuthor = (work.author || []).find(
-      (author) =>
-        nameSimilarity(crossrefAuthorName(author), requestedName) >= 0.94,
-    );
-    if (!matchingAuthor) continue;
-    const affiliations = (matchingAuthor.affiliation || [])
-      .map((item) => clean(item.name))
-      .filter(Boolean);
-    const institutionMatch = affiliations.some((affiliation) =>
-      institutionMatchesAny(affiliation, institutionQueries),
-    );
-    const topicMatch = [
-      ...(work.title || []),
-      ...(work["container-title"] || []),
-      ...(work.subject || []),
-      ...affiliations,
-    ].some((value) => textMatchesAny(value, topicQueries));
-    if (
-      !institutionMatch &&
-      !topicMatch &&
-      !hasAnthropologyIdentityEvidence(work, matchingAuthor)
-    ) {
-      continue;
-    }
-    accepted.push({ work, author: matchingAuthor });
-  }
-  if (!accepted.length) return [];
-  const authorNames = unique(
-    accepted.map((item) => crossrefAuthorName(item.author)),
+  }>(url, "Crossref", attempted);
+  // A contextual match can make a record worth showing. It does not permit
+  // grouping different works under the same person.
+  const matches = crossrefCandidates(
+    data.message?.items || [], [requestedName], institutionQueries, topicQueries, false,
+    (work, author) => {
+      if (nameSimilarity(crossrefAuthorName(author), requestedName) < 0.94) return false;
+      const affiliations = (author.affiliation || []).map((item) => clean(item.name)).filter(Boolean);
+      return affiliations.some(item => institutionMatchesAny(item, institutionQueries)) ||
+        [...(work.title || []), ...(work["container-title"] || []), ...(work.subject || []), ...affiliations]
+          .some(value => textMatchesAny(value, topicQueries)) ||
+        hasAnthropologyIdentityEvidence(work, author);
+    },
   );
-  const orcids = unique(
-    accepted.map((item) => normalizeOrcid(item.author.ORCID)),
-  );
-  const orcid = orcids.length === 1 ? orcids[0] : "";
-  const label = bestDisplayName([requestedName, ...authorNames]);
-  const candidate = emptyCandidate(label, "Crossref（限流降级）", {
-    orcid,
-  });
-  const works = uniqueSortedWorks(
-    accepted
-      .map((item) => scholarWorkFromCrossref(item.work))
-      .filter((item): item is ScholarWork => Boolean(item)),
-  );
-  candidate.candidateId = orcid
-    ? `orcid:${orcid}`
-    : `crossref-name:${canonicalPersonName(label)}`;
-  candidate.value = candidate.candidateId;
-  candidate.institutions = unique(
-    accepted.flatMap((item) =>
-      (item.author.affiliation || []).map((affiliation) => affiliation.name),
-    ),
-  );
-  candidate.institution = candidate.institutions[0] || "单位待确认";
-  candidate.researchAreas = unique(
-    accepted.flatMap((item) => item.work.subject || []),
-  ).slice(0, 8);
-  candidate.representativeWorks = works;
-  candidate.verifiedWorkDois = unique(works.map((work) => work.doi)).slice(
-    0,
-    120,
-  );
-  candidate.worksCount = works.length;
-  candidate.coauthorNames = unique(
-    accepted.flatMap((item) =>
-      (item.work.author || [])
-        .map(crossrefAuthorName)
-        .filter(
-          (authorName) =>
-            canonicalPersonName(authorName) !== canonicalPersonName(label),
-        ),
-    ),
-  ).slice(0, 30);
-  candidate.trackingStatus = orcid ? "verified" : "limited";
-  candidate.mergeConfidence = orcid ? "verified" : "unconfirmed";
-  candidate.identityWarnings = orcid
-    ? []
-    : [
-        "公开作者索引当前被限流；这是按完整姓名和人类学证据筛选的临时档案，稍后可重新核验稳定作者 ID。",
-      ];
-  return [candidate];
+  return matches.map(candidate => ({
+    ...candidate,
+    label: bestDisplayName([requestedName, candidate.label]),
+    sources: ["Crossref（降级检索）"],
+  }));
 }
 
 function fuzzyAuthorQuery(value: string) {
@@ -983,7 +913,7 @@ function fuzzyAuthorQuery(value: string) {
     .join(" ");
 }
 
-async function openAlexAutocompleteAuthorSearch(variants: string[]) {
+async function openAlexAutocompleteAuthorSearch(variants: string[], attempted: Set<string>) {
   const latinVariants = variants.filter(
     (item) => !hasHan(item) && /[a-z]/i.test(item),
   );
@@ -999,7 +929,7 @@ async function openAlexAutocompleteAuthorSearch(variants: string[]) {
       url.searchParams.set("q", query);
       const data = await fetchJson<{
         results?: OpenAlexAutocompleteAuthor[];
-      }>(url, "OpenAlex autocomplete");
+      }>(url, "OpenAlex autocomplete", attempted);
       return data.results || [];
     }),
   );
@@ -1061,6 +991,7 @@ async function openAlexAutocompleteAuthorSearch(variants: string[]) {
 
 async function openAlexAuthorSearch(
   variants: string[],
+  attempted: Set<string>,
   { fuzzy = false }: { fuzzy?: boolean } = {},
 ) {
   const latinVariants = variants.filter(
@@ -1084,6 +1015,7 @@ async function openAlexAuthorSearch(
       const data = await fetchJson<{ results?: OpenAlexAuthor[] }>(
         url,
         "OpenAlex",
+        attempted,
       );
       return data.results || [];
     }),
@@ -1162,7 +1094,7 @@ async function attachOpenAlexWorks(candidates: ScholarCandidate[]) {
   }
 }
 
-async function semanticAuthorSearch(variants: string[]) {
+async function semanticAuthorSearch(variants: string[], attempted: Set<string>) {
   const preferred =
     variants.find((item) => !hasHan(item) && /[a-z]/i.test(item)) ||
     variants[0];
@@ -1180,6 +1112,7 @@ async function semanticAuthorSearch(variants: string[]) {
       const data = await fetchJson<{ data?: SemanticScholarAuthor[] }>(
         url,
         "Semantic Scholar",
+        attempted,
       );
       return data.data || [];
     }),
@@ -1198,7 +1131,7 @@ async function semanticAuthorSearch(variants: string[]) {
   const candidates = [...authors.values()]
     .map(semanticCandidate)
     .filter((item): item is ScholarCandidate => Boolean(item));
-  const expandedCandidates = candidates.map((candidate, index) => {
+  const expandedCandidates: ScholarCandidate[] = candidates.map((candidate, index) => {
     const expanded = initialExpandedName(candidate.label, preferred);
     return {
       ...candidate,
@@ -1221,6 +1154,7 @@ async function semanticAuthorSearch(variants: string[]) {
     const supplemented = await supplementSemanticCandidateFromCrossref(
       mainCandidate,
       initialExpandedName(mainCandidate.label, preferred) || preferred,
+      attempted,
     );
     const index = expandedCandidates.findIndex(
       (candidate) => candidate.candidateId === mainCandidate.candidateId,
@@ -1343,17 +1277,12 @@ function sharedCanonicalName(
 function scholarWorkKey(work: ScholarWork) {
   const doi = normalizeDoi(work.doi);
   if (doi) return `doi:${doi}`;
+  if (work.id && work.id !== work.title.toLowerCase()) return `id:${work.id}`;
   return `title:${normalizeName(work.title)}:${work.year || ""}`;
 }
 
 function sameScholarWork(left: ScholarWork, right: ScholarWork) {
-  const leftDoi = normalizeDoi(left.doi);
-  const rightDoi = normalizeDoi(right.doi);
-  if (leftDoi && rightDoi) return leftDoi === rightDoi;
-  return (
-    normalizeName(left.title) === normalizeName(right.title) &&
-    (!left.year || !right.year || left.year === right.year)
-  );
+  return scholarWorkKey(left) === scholarWorkKey(right);
 }
 
 function candidateDois(candidate: ScholarCandidate) {
@@ -1369,9 +1298,41 @@ type IdentityLink = {
   evidence: string[];
 };
 
+// If one stable ID connects records with conflicting ORCIDs, choosing a
+// side for any intermediate record would depend on response order.
+function ambiguousIdentities(candidates: ScholarCandidate[]) {
+  const ids = candidates.map(candidate => [
+    ...candidate.openAlexIds.map(id => "openalex:" + id),
+    ...candidate.semanticScholarIds.map(id => "semantic:" + id),
+  ]);
+  const byId = new Map<string, number[]>();
+  ids.forEach((keys, index) => {
+    for (const key of keys) byId.set(key, [...(byId.get(key) || []), index]);
+  });
+  const seen = new Set<number>();
+  const ambiguous = new Set<number>();
+  for (const start of candidates.keys()) {
+    if (seen.has(start)) continue;
+    const related = new Set([start]);
+    const orcids = new Set<string>();
+    for (const index of related) {
+      seen.add(index);
+      const orcid = normalizeOrcid(candidates[index].orcid);
+      if (orcid) orcids.add(orcid);
+      for (const key of ids[index]) {
+        for (const next of byId.get(key) || []) related.add(next);
+        byId.delete(key);
+      }
+    }
+    if (orcids.size > 1) for (const index of related) ambiguous.add(index);
+  }
+  return ambiguous;
+}
+
 function identityLink(
   left: ScholarCandidate,
   right: ScholarCandidate,
+  ambiguous: boolean,
 ): IdentityLink {
   if (left.orcid && right.orcid && left.orcid !== right.orcid) {
     return { connect: false, confidence: "high", evidence: [] };
@@ -1388,14 +1349,11 @@ function identityLink(
   if (left.orcid && right.orcid && left.orcid === right.orcid) {
     verifiedEvidence.push("相同 ORCID");
   }
-  if (overlap(left.openAlexIds, right.openAlexIds)) {
+  if (!ambiguous && overlap(left.openAlexIds, right.openAlexIds)) {
     verifiedEvidence.push("相同 OpenAlex ID");
   }
-  if (overlap(left.semanticScholarIds, right.semanticScholarIds)) {
+  if (!ambiguous && overlap(left.semanticScholarIds, right.semanticScholarIds)) {
     verifiedEvidence.push("相同 Semantic Scholar ID");
-  }
-  if (overlap(candidateDois(left), candidateDois(right))) {
-    verifiedEvidence.push("共同作品 DOI");
   }
   if (verifiedEvidence.length) {
     return {
@@ -1544,11 +1502,12 @@ function labelQuality(value: string) {
 }
 
 function uniqueSortedWorks(works: ScholarWork[], limit = 1000) {
-  return works
-    .filter(
-      (work, index, all) =>
-        all.findIndex((item) => sameScholarWork(item, work)) === index,
-    )
+  const byId = new Map<string, ScholarWork>();
+  for (const work of works) {
+    const key = scholarWorkKey(work);
+    if (!byId.has(key)) byId.set(key, work);
+  }
+  return [...byId.values()]
     .sort(
       (left, right) =>
         (right.year || 0) - (left.year || 0) ||
@@ -1649,6 +1608,7 @@ function finalizeCandidate(
 export function consolidateScholarCandidates(
   candidates: ScholarCandidate[],
 ) {
+  const ambiguous = ambiguousIdentities(candidates);
   const parents = candidates.map((_, index) => index);
   const componentEvidence = candidates.map(() => [] as string[]);
   const componentConfidence = candidates.map(
@@ -1699,7 +1659,7 @@ export function consolidateScholarCandidates(
 
   for (let left = 0; left < candidates.length; left += 1) {
     for (let right = left + 1; right < candidates.length; right += 1) {
-      const link = identityLink(candidates[left], candidates[right]);
+      const link = identityLink(candidates[left], candidates[right], ambiguous.has(left) || ambiguous.has(right));
       if (link.connect) union(left, right, link);
     }
   }
@@ -1995,7 +1955,7 @@ function rankCandidate(
     score += 6;
     reasons.push("多个索引相互印证");
   }
-  if (candidate.institutionalProfileUrl) {
+  if (candidate.institutionalProfileUrl && candidate.institutionalProfileVerifiedAt) {
     score += 45;
     reasons.push("机构个人主页已核验");
   }
@@ -2033,6 +1993,7 @@ export async function searchScholars({
 }) {
   const cleanQuery = clean(query, 180);
   const variants = scholarQueryVariants(cleanQuery);
+  const attempted = new Set<string>();
   const providerVariants = unique([
     ...variants.filter(
       (item) => !hasHan(item) && /[a-z]/i.test(item),
@@ -2119,7 +2080,7 @@ export async function searchScholars({
       let openAlexError = "";
       try {
         candidates.push(
-          ...(await openAlexAuthorSearch(variants)),
+          ...(await openAlexAuthorSearch(variants, attempted)),
         );
         discoverySource = "openalex-search";
       } catch (error) {
@@ -2129,7 +2090,7 @@ export async function searchScholars({
       if (!candidates.length) {
         try {
           candidates.push(
-            ...(await openAlexAutocompleteAuthorSearch(variants)),
+            ...(await openAlexAutocompleteAuthorSearch(variants, attempted)),
           );
           discoverySource = "openalex-autocomplete";
         } catch (error) {
@@ -2140,7 +2101,7 @@ export async function searchScholars({
       if (!candidates.length) {
         try {
           candidates.push(
-            ...(await openAlexAuthorSearch(variants, { fuzzy: true })),
+            ...(await openAlexAuthorSearch(variants, attempted, { fuzzy: true })),
           );
           discoverySource = "openalex-fuzzy";
         } catch (error) {
@@ -2152,7 +2113,7 @@ export async function searchScholars({
     }
     if (!candidates.length) {
       try {
-        candidates.push(...(await semanticAuthorSearch(providerVariants)));
+        candidates.push(...(await semanticAuthorSearch(providerVariants, attempted)));
         discoverySource = "semantic-scholar";
       } catch (error) {
         warnings.push(
@@ -2166,6 +2127,7 @@ export async function searchScholars({
         candidates.push(
           ...(await crossrefNameFallback(
             providerVariants[0] || cleanQuery,
+            attempted,
             institutionQueries,
             topicQueries,
           )),
@@ -2182,19 +2144,10 @@ export async function searchScholars({
   const safeHomepage = safeInstitutionalProfileUrl(homepage);
   if (homepage && !safeHomepage) {
     warnings.push("机构主页必须是公开的 HTTPS 地址。该链接未保存。");
-  } else if (safeHomepage) {
-    warnings.push("机构主页仅作为人工核验链接保存；程序不会自动抓取或据此合并作者档案。");
   }
-  const verifiedCandidates = safeHomepage
-    ? candidates.map((candidate) => ({
-        ...candidate,
-        institutionalProfileUrl: safeHomepage,
-        profileUrls: unique([safeHomepage, ...candidate.profileUrls]),
-      }))
-    : candidates;
   const identityCandidates = workMode
-    ? consolidateScholarCandidates(verifiedCandidates)
-    : verifiedCandidates
+    ? consolidateScholarCandidates(candidates)
+    : candidates
         .filter(
           (candidate, index, all) =>
             all.findIndex(
@@ -2239,9 +2192,24 @@ export async function searchScholars({
           : candidate.scoreReasons,
     }));
 
+  if (safeHomepage) {
+    // Never score or verify an identity using a link supplied by the searcher.
+    const possible = ranked.length === 1 ? ranked : ranked.filter(candidate =>
+      candidate.institutions.some(item => institutionMatchesAny(item, institutionQueries)),
+    );
+    if (possible.length === 1) {
+      possible[0].institutionalProfileUrl = safeHomepage;
+      possible[0].profileUrls = unique([safeHomepage, ...possible[0].profileUrls]);
+      warnings.push("机构主页仅供人工核对，程序未访问或核验此链接。");
+    } else {
+      warnings.push("尚不能确定机构主页属于哪位学者，未关联此链接。");
+    }
+  }
+
   return {
     results: ranked,
     queryVariants: variants,
+    attemptedQueries: [...attempted],
     warnings: unique(warnings),
     openAlexConfigured,
     semanticScholarConfigured,
@@ -2271,13 +2239,13 @@ async function openAlexWorkAuthorSearch(query: string) {
   for (const work of works) {
     const representative = scholarWorkFromOpenAlex(work);
     if (!representative) continue;
-    for (const authorship of work.authorships || []) {
+    for (const [position, authorship] of (work.authorships || []).entries()) {
       const id = entityId(authorship.author?.id, /^A\d+$/);
       const label = clean(
         authorship.raw_author_name || authorship.author?.display_name,
       );
       if (!label) continue;
-      const key = `${canonicalPersonName(label)}:${representative.doi || representative.id}`;
+      const key = `${position}:${id}:${canonicalPersonName(label)}:${representative.doi || representative.id}`;
       let candidate = authors.get(key);
       if (!candidate) {
         candidate = emptyCandidate(label, "OpenAlex 作品记录", {});
@@ -2415,188 +2383,141 @@ async function fetchOpenAlexAuthorWorks(
   };
 }
 
-async function getOpenAlexProfile(idOrOrcid: string) {
-  const id = entityId(idOrOrcid, /^A\d+$/) || normalizeOrcid(idOrOrcid);
-  if (!id) return null;
-  const url = new URL(
-    `https://api.openalex.org/authors/${encodeURIComponent(id)}`,
-  );
-  const author = await fetchJson<OpenAlexAuthor>(url, "OpenAlex author");
-  const candidate = openAlexCandidate(author);
-  if (!candidate) return null;
-  const worksData = await fetchOpenAlexAuthorWorks(candidate.openAlexIds);
-  candidate.representativeWorks = worksData.works;
-  candidate.coauthorNames = unique(
-    worksData.records.flatMap((work) =>
-      (work.authorships || [])
-        .filter(
-          (item) =>
-            entityId(item.author?.id, /^A\d+$/) !==
-            candidate.openAlexIds[0],
-        )
-        .map((item) => item.author?.display_name),
-    ),
-  ).slice(0, 40);
-  candidate.verifiedWorkDois = unique(
-    candidate.representativeWorks.map((item) => item.doi),
-  ).slice(0, 120);
-  return candidate;
+class IdentityConflict extends Error {
+  constructor() {
+    super("索引返回的身份与已有资料冲突，请核对作者标识或 ORCID。");
+  }
 }
 
-async function getOpenAlexGroupProfile(
-  requestedIds: string[],
-  requestedOrcid?: string,
-  fallbackName?: string,
-) {
-  const ids = unique(requestedIds)
-    .map((item) => entityId(item, /^A\d+$/))
-    .filter(Boolean)
-    .slice(0, 30);
-  const orcid = normalizeOrcid(requestedOrcid);
+function matchesAuthorName(name: string | undefined, labels: (string | undefined)[]) {
+  return !name || labels.some(label => label &&
+    (nameSimilarity(label, name) >= 0.78 || Boolean(initialExpandedName(label, name))));
+}
+
+async function getOpenAlexProfile(id: string) {
+  const orcid = normalizeOrcid(id);
+  return directProfile({ openAlexIds: orcid ? [] : [id], orcid });
+}
+
+async function getSemanticProfile(id: string) {
+  return directProfile({ semanticScholarIds: [id] });
+}
+
+async function directProfile(ids: Parameters<typeof getScholarProfile>[0]) {
+  const profile = await getScholarProfile(ids);
+  if (!profile.candidate && profile.warnings.length) throw new Error(profile.warnings[0]);
+  return profile.candidate && {
+    ...profile.candidate,
+    representativeWorks: profile.works,
+    identityWarnings: unique([...profile.candidate.identityWarnings, ...profile.warnings]),
+  };
+}
+
+async function openAlexProfiles(ids: string[], orcid: string) {
   const lookup = ids[0] || orcid;
-  if (!lookup) return null;
-  let authors: OpenAlexAuthor[] = [];
-  try {
-    if (ids.length > 1) {
-      const authorsUrl = new URL("https://api.openalex.org/authors");
-      authorsUrl.searchParams.set("filter", `openalex:${ids.join("|")}`);
-      authorsUrl.searchParams.set("per-page", String(ids.length));
-      const data = await fetchJson<{ results?: OpenAlexAuthor[] }>(
-        authorsUrl,
-        "OpenAlex authors",
-      );
-      authors = data.results || [];
-    } else {
-      const authorUrl = new URL(
-        `https://api.openalex.org/authors/${encodeURIComponent(lookup)}`,
-      );
-      authors = [
-        await fetchJson<OpenAlexAuthor>(authorUrl, "OpenAlex author"),
-      ];
-    }
-  } catch {
-    // A saved stable ID can still be used when author metadata is unavailable.
+  let authors: OpenAlexAuthor[];
+  if (ids.length > 1) {
+    const url = new URL("https://api.openalex.org/authors");
+    url.searchParams.set("filter", "openalex:" + ids.join("|"));
+    url.searchParams.set("per-page", String(ids.length));
+    const data = await fetchJson<{ results?: OpenAlexAuthor[] }>(url, "OpenAlex authors");
+    authors = data.results || [];
+  } else {
+    const url = new URL("https://api.openalex.org/authors/" + encodeURIComponent(lookup));
+    authors = [await fetchJson<OpenAlexAuthor>(url, "OpenAlex author")];
   }
-
-  const compatibleAuthors = authors
-    .filter((author) => {
-      const authorOrcid = normalizeOrcid(author.orcid);
-      if (orcid && authorOrcid && authorOrcid !== orcid) return false;
-      if (!fallbackName) return true;
-      return nameSimilarity(author.display_name, fallbackName) >= 0.78;
-    })
-    .sort(
-      (left, right) =>
-        (right.works_count || 0) - (left.works_count || 0),
-    );
-  const orcidAnchored = orcid
-    ? compatibleAuthors.filter(
-        (author) => normalizeOrcid(author.orcid) === orcid,
-      )
-    : [];
-  const trustedAuthors = orcidAnchored.length
-    ? orcidAnchored
-    : compatibleAuthors.slice(0, 1);
-  const primaryAuthor = trustedAuthors[0] || authors[0];
-  let candidate = primaryAuthor ? openAlexCandidate(primaryAuthor) : null;
-  if (!candidate && fallbackName) {
-    candidate = emptyCandidate(
-      canonicalDisplayName(fallbackName),
-      "OpenAlex 已保存档案",
-      { openAlex: ids[0], orcid },
-    );
+  const profiles: ScholarCandidate[] = [];
+  for (const author of authors) {
+    if (!author || (!author.id && !author.display_name && !author.orcid)) continue;
+    const id = entityId(author.id, /^A\d+$/);
+    const reported = normalizeOrcid(author.orcid);
+    if ((ids.length ? !ids.includes(id) : reported !== orcid) ||
+        (reported && orcid && reported !== orcid)) throw new IdentityConflict();
+    const profile = openAlexCandidate(author);
+    if (profile) profiles.push(profile);
   }
-  if (!candidate) return null;
-
-  const trustedIds = unique(
-    trustedAuthors.length
-      ? trustedAuthors.map((author) => entityId(author.id, /^A\d+$/))
-      : candidate.openAlexIds.length
-        ? candidate.openAlexIds
-        : ids.slice(0, 1),
-  );
-  const excludedIds = ids.filter((id) => !trustedIds.includes(id));
-  candidate.openAlexIds = trustedIds;
-  candidate.externalIds.openAlex = trustedIds[0];
-  candidate.orcid = normalizeOrcid(candidate.orcid) || orcid || undefined;
-  candidate.externalIds.orcid = candidate.orcid;
-  candidate.mergedRecordCount = Math.max(trustedIds.length, 1);
-  candidate.mergeEvidence = trustedIds.length > 1
-    ? unique([...candidate.mergeEvidence, "相同 ORCID"])
-    : [];
-  if (excludedIds.length) {
-    candidate.identityWarnings = unique([
-      ...candidate.identityWarnings,
-      `已停止沿用 ${excludedIds.length} 条旧版自动合并记录；当前只追踪经过稳定身份锚定的主档案。`,
-    ]);
-  }
-  if (!trustedIds.length) return candidate;
-  const worksData = await fetchOpenAlexAuthorWorks(trustedIds);
-  candidate.representativeWorks = worksData.works;
-  const ownIds = new Set(trustedIds);
-  candidate.coauthorNames = unique(
-    worksData.records.flatMap((work) =>
-      (work.authorships || [])
-        .filter(
-          (item) =>
-            !ownIds.has(entityId(item.author?.id, /^A\d+$/)),
-        )
-        .map((item) => item.author?.display_name),
-    ),
-  ).slice(0, 50);
-  candidate.verifiedWorkDois = unique(
-    candidate.representativeWorks.map((item) => item.doi),
-  ).slice(0, 120);
-  candidate.worksCount = Math.max(
-    candidate.worksCount || 0,
-    candidate.representativeWorks.length,
-  );
-  return candidate;
+  return profiles;
 }
 
-async function getSemanticProfile(id: string, preferredName = "") {
-  const authorId = clean(id, 160);
-  if (!authorId) return null;
+async function semanticProfile(id: string, orcid: string) {
   const url = new URL(
-    `https://api.semanticscholar.org/graph/v1/author/${encodeURIComponent(authorId)}`,
+    "https://api.semanticscholar.org/graph/v1/author/" + encodeURIComponent(id),
   );
-  url.searchParams.set(
-    "fields",
-    "name,affiliations,paperCount,hIndex,url,externalIds",
+  url.searchParams.set("fields", "name,affiliations,paperCount,hIndex,url,externalIds");
+  const author = await fetchJson<SemanticScholarAuthor>(url, "Semantic Scholar author");
+  const reported = semanticOrcids(author);
+  if ((author.authorId && author.authorId !== id) || reported.length > 1 ||
+      (reported[0] && orcid && reported[0] !== orcid)) throw new IdentityConflict();
+  const profile = semanticCandidate(author);
+  return profile ? [profile] : [];
+}
+
+async function openAlexProfileWorks(ids: string[], orcid?: string) {
+  const { works, records } = await fetchOpenAlexAuthorWorks(ids);
+  const ownIds = new Set(ids);
+  const coauthors: (string | undefined)[] = [];
+  const reported = new Set(orcid ? [orcid] : []);
+  for (const record of records) {
+    const authors = record.authorships || [];
+    let hasAuthor = false;
+    let identified = false;
+    for (const { author } of authors) {
+      const id = entityId(author?.id, /^A\d+$/);
+      if (id) identified = true;
+      if (ownIds.has(id)) {
+        hasAuthor = true;
+        const value = normalizeOrcid(author?.orcid);
+        if (value) reported.add(value);
+      } else coauthors.push(author?.display_name);
+    }
+    if ((identified && !hasAuthor) || reported.size > 1) throw new IdentityConflict();
+  }
+  return { works, coauthors };
+}
+
+async function semanticProfileWorks(profile: ScholarCandidate) {
+  const id = profile.semanticScholarIds[0];
+  const url = new URL(
+    "https://api.semanticscholar.org/graph/v1/author/" + encodeURIComponent(id) + "/papers",
   );
-  const author = await fetchJson<SemanticScholarAuthor>(
-    url,
-    "Semantic Scholar author",
-  );
-  const papersUrl = new URL(
-    `https://api.semanticscholar.org/graph/v1/author/${encodeURIComponent(authorId)}/papers`,
-  );
-  papersUrl.searchParams.set("limit", "1000");
-  papersUrl.searchParams.set(
-    "fields",
-    "title,year,publicationDate,venue,url,abstract,externalIds,authors",
-  );
-  const papers = await fetchJson<{ data?: SemanticScholarPaper[] }>(
-    papersUrl,
-    "Semantic Scholar papers",
-  );
-  author.authorId = author.authorId || authorId;
-  author.papers = papers.data || [];
-  let candidate = semanticCandidate(author);
-  if (!candidate) return null;
-  candidate.representativeWorks = uniqueSortedWorks(
-    (author.papers || [])
-      .map(scholarWorkFromSemantic)
-      .filter((item): item is ScholarWork => Boolean(item)),
-  );
-  candidate.verifiedWorkDois = unique(
-    candidate.representativeWorks.map((item) => item.doi),
-  ).slice(0, 40);
-  candidate = await supplementSemanticCandidateFromCrossref(
-    candidate,
-    preferredName || candidate.label,
-  );
-  return candidate;
+  url.searchParams.set("limit", "1000");
+  url.searchParams.set("fields", "title,year,publicationDate,venue,url,abstract,externalIds,authors");
+  const papers = await fetchJson<{ data?: SemanticScholarPaper[] }>(url, "Semantic Scholar papers");
+  const records = papers.data || [];
+  const coauthors: (string | undefined)[] = [];
+  for (const paper of records) {
+    const authors = paper.authors || [];
+    if (authors.some(author => author.authorId) &&
+        !authors.some(author => author.authorId === id)) throw new IdentityConflict();
+    for (const author of authors) {
+      if (author.authorId !== id && canonicalPersonName(author.name || "") !== canonicalPersonName(profile.label)) {
+        coauthors.push(author.name);
+      }
+    }
+  }
+  const works = records.map(scholarWorkFromSemantic).filter((item): item is ScholarWork => Boolean(item));
+  return { works, coauthors };
+}
+
+function openAlexBatches(ids: string[]) {
+  const batches: string[][] = [];
+  for (let index = 0; index < ids.length; index += 30) batches.push(ids.slice(index, index + 30));
+  return batches;
+}
+
+// Resolve all identity evidence before any paper lookups. Preserve request
+// order despite provider response order and keep concurrent requests bounded.
+async function profileResults<T>(jobs: (() => Promise<T>)[], warnings: string[]) {
+  const results: T[] = [];
+  for (let index = 0; index < jobs.length; index += 3) {
+    const batch = await Promise.allSettled(jobs.slice(index, index + 3).map(job => job()));
+    for (const result of batch) {
+      if (result.status === "fulfilled") results.push(result.value);
+      else if (result.reason instanceof IdentityConflict) throw result.reason;
+      else warnings.push("部分学者资料暂时不可用，请稍后重试。");
+    }
+  }
+  return results;
 }
 
 export async function getScholarProfile({
@@ -2612,67 +2533,87 @@ export async function getScholarProfile({
   orcid?: string;
   name?: string;
 }) {
-  const jobs: Promise<ScholarCandidate | null>[] = [];
-  if (openAlexIds.length || orcid) {
-    jobs.push(getOpenAlexGroupProfile(openAlexIds, orcid, name));
-  }
-  const primarySemanticId = unique(semanticScholarIds)[0];
-  if (primarySemanticId && !openAlexIds.length && !orcid) {
-    jobs.push(getSemanticProfile(primarySemanticId, name));
-  }
-  if (!jobs.length && name) {
+  const alex = unique(openAlexIds.map(item => entityId(item, /^A\d+$/)));
+  const semantic = unique(semanticScholarIds);
+  const savedOrcid = normalizeOrcid(orcid);
+  const warnings: string[] = [];
+  const unconfirmed = (warnings: string[], candidates: ScholarCandidate[] = []) => ({
+    candidate: null, candidates, works: [] as ScholarWork[], warnings, needsConfirmation: true,
+  });
+  if (!alex.length && !semantic.length && !savedOrcid) {
+    if (!name) return unconfirmed(["请确认学者标识。"]);
     const search = await searchScholars({ query: name, mode: "name" });
-    return {
-      candidate: null,
-      candidates: search.results,
-      works: [],
-      needsConfirmation: true,
-      warnings: search.warnings,
-    };
+    return unconfirmed(search.warnings, search.results);
   }
-  const settled = await Promise.allSettled(jobs);
-  const candidates = settled
-    .filter(
-      (result): result is PromiseFulfilledResult<ScholarCandidate | null> =>
-        result.status === "fulfilled",
-    )
-    .map((result) => result.value)
-    .filter((item): item is ScholarCandidate => Boolean(item));
-  let candidate = candidates[0] || null;
-  const works = uniqueSortedWorks(candidate?.representativeWorks || []);
-  if (candidate) {
-    const expanded = name
-      ? initialExpandedName(candidate.label, name)
-      : "";
+  try {
+    const groups = openAlexBatches(alex);
+    if (!alex.length && !semantic.length && savedOrcid) groups.push([]);
+    const profiles = (await profileResults([
+      ...groups.map(ids => () => openAlexProfiles(ids, savedOrcid)),
+      ...semantic.map(id => () => semanticProfile(id, savedOrcid)),
+    ], warnings)).flat();
+
+    const reported = unique([savedOrcid, ...profiles.map(profile => profile.orcid)]);
+    if (reported.length > 1) throw new IdentityConflict();
+    for (const profile of profiles) {
+      if (savedOrcid && profile.orcid === savedOrcid) continue;
+      if (!matchesAuthorName(name, [profile.label, ...profile.aliases])) throw new IdentityConflict();
+    }
+
+    const byAlex = new Map(profiles.filter(p => p.openAlexIds.length).map(p => [p.openAlexIds[0], p]));
+    const bySemantic = new Map(profiles.filter(p => p.semanticScholarIds.length).map(p => [p.semanticScholarIds[0], p]));
+    const ordered = alex.length || semantic.length
+      ? [...alex.map(id => byAlex.get(id)), ...semantic.map(id => bySemantic.get(id))]
+      : profiles;
+    if (!ordered.length || ordered.some(profile => !profile)) {
+      warnings.push("未取得部分作者档案，请稍后重试。");
+    }
+    // Only the saved primary ID or an explicitly saved ORCID anchors the
+    // request. A secondary namesake must never promote its own ORCID.
+    let primary = ordered[0];
+    if (!primary && alex[0] && name) {
+      primary = emptyCandidate(canonicalDisplayName(name), "OpenAlex 已保存档案", {
+        openAlex: alex[0], orcid: savedOrcid,
+      });
+      primary.identityWarnings = ["暂时无法取得作者资料，当前按已保存的作者标识查询。"];
+    }
+    const anchor = savedOrcid || primary?.orcid;
+    const trusted = primary ? [primary] : [];
+    for (const profile of ordered.slice(1)) {
+      if (!profile) continue;
+      if (anchor && profile.orcid === anchor && (!primary || primary.orcid === anchor)) trusted.push(profile);
+      else warnings.push("部分关联档案缺少共同的身份依据，未合并其成果。");
+    }
+    if (!trusted.length) return unconfirmed(unique(warnings));
+    let candidate = trusted.reduce(mergeCandidate);
+    if (trusted.length > 1) candidate.mergeEvidence = unique([...candidate.mergeEvidence, "相同 ORCID"]);
+    candidate.orcid ||= savedOrcid || undefined;
+    candidate.externalIds.orcid = candidate.orcid;
+    const data = await profileResults([
+      ...openAlexBatches(candidate.openAlexIds).map(ids => () => openAlexProfileWorks(ids, candidate.orcid)),
+      ...trusted.filter(p => p.semanticScholarIds.length).map(profile => () => semanticProfileWorks(profile)),
+    ], warnings);
+    candidate.coauthorNames = unique(data.flatMap(item => item.coauthors)).slice(0, 50);
+    candidate.representativeWorks = uniqueSortedWorks(data.flatMap(item => item.works));
+    candidate.verifiedWorkDois = unique([
+      ...candidate.representativeWorks.map(work => work.doi),
+    ]).slice(0, 120);
+    if (candidate.semanticScholarIds.length) {
+      candidate = await supplementSemanticCandidateFromCrossref(candidate, name || candidate.label);
+    }
+    candidate.verifiedWorkDois = unique([...verifiedWorkDois.map(normalizeDoi), ...candidate.verifiedWorkDois]).slice(0, 120);
+    const works = candidate.representativeWorks;
+    const expanded = name ? initialExpandedName(candidate.label, name) : "";
     candidate = {
       ...candidate,
       label: canonicalDisplayName(expanded || candidate.label),
-      aliases: expanded
-        ? unique([candidate.label, ...candidate.aliases])
-        : candidate.aliases,
-      verifiedWorkDois: unique([
-        ...candidate.verifiedWorkDois,
-        ...verifiedWorkDois.map(normalizeDoi),
-      ]).slice(0, 120),
-      worksCount:
-        Math.max(candidate.worksCount || 0, works.length) || undefined,
+      aliases: expanded ? unique([candidate.label, ...candidate.aliases]) : candidate.aliases,
+      worksCount: Math.max(candidate.worksCount || 0, works.length) || undefined,
       representativeWorks: works.slice(0, 3),
     };
+    return { candidate, candidates: [], works, needsConfirmation: false, warnings: unique(warnings) };
+  } catch (error) {
+    if (error instanceof IdentityConflict) return unconfirmed([error.message]);
+    throw error;
   }
-  return {
-    candidate,
-    candidates: [],
-    works,
-    needsConfirmation: !candidate,
-    warnings: unique([
-      ...settled
-        .filter((result) => result.status === "rejected")
-        .map((result) =>
-          result.status === "rejected"
-            ? clean(result.reason?.message) || "一个索引暂时不可用"
-            : "",
-        )
-        .filter(Boolean),
-    ]),
-  };
 }

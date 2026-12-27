@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { localWrite, SaveError } from "./lib/local-writes";
 import { useLocalWrites } from "./lib/use-local-writes";
+import { cleanExternalId, cleanOrcid, normalizeScholarName, compareScholars } from "./lib/scholar-identity";
+import { articleDoi, reuseArchivedArticleIds } from "./lib/article-merge";
 import { journalForMatch, journalId } from "./lib/journal";
 import { updateSummary, type UpdateAttempt } from "./lib/update-summary";
 import {
@@ -72,6 +74,7 @@ type ScholarWork = {
   familyIds?: string[];
 };
 type SearchResult = {
+  subscriptionId?: string;
   candidateId?: string;
   label: string;
   value: string;
@@ -524,58 +527,97 @@ function missingArchiveArticle(id: string): Article {
   };
 }
 
-function articleMatchesScholar(article: Article, scholar: Scholar) {
-  return article.matches.some(
-    (match) =>
-      match.kind === "scholar" &&
-      ((match.subscriptionId &&
-        match.subscriptionId === scholar.subscriptionId) ||
-        match.label.toLowerCase() === scholar.label.toLowerCase()),
-  );
+function resolveProfile(profiles: LocalData["scholarProfiles"], person: SearchResult | Scholar) {
+  const matches = Object.entries(profiles).filter(([, profile]) =>
+    compareScholars(profile.candidate, person) === "same");
+  const ambiguous = matches.some(([, a], index) => matches.slice(index + 1).some(([, b]) =>
+    compareScholars(a.candidate, b.candidate) !== "same"));
+  if (ambiguous) return { ambiguous };
+  const [key, profile] = matches.find(([id]) => id === scholarIdentityKey(person)) || matches[0] || [];
+  return { key, profile, ambiguous };
 }
 
-function articlePublishedSinceFollow(
-  article: Article,
-  subscriptions: Subscriptions,
-) {
-  return article.matches.some((match) => {
-    if (match.kind === "scholar") {
-      const scholar = subscriptions.scholar.find(
-        (item) =>
-          (match.subscriptionId &&
-            item.subscriptionId === match.subscriptionId) ||
-          item.label.toLowerCase() === match.label.toLowerCase(),
-      );
-      return scholar
-        ? publicationIsAfterFollow(
-            {
-              publishedAt: article.publishedAt,
-              publishedPrecision: effectivePublicationPrecision(
-                article.publishedAt,
-                article.publishedPrecision,
-              ),
-            },
-            safeTimestamp(scholar.followedAt),
-          )
-        : false;
-    }
-    if (match.kind === "journal") {
-      const journal = journalForMatch(subscriptions.journal, match);
-      return journal
-        ? publicationIsAfterFollow(
-            {
-              publishedAt: article.publishedAt,
-              publishedPrecision: effectivePublicationPrecision(
-                article.publishedAt,
-                article.publishedPrecision,
-              ),
-            },
-            safeTimestamp(journal.followedAt),
-          )
-        : false;
-    }
-    return false;
+function followedProfile(scholars: Scholar[], candidate: SearchResult) {
+  const possible = scholars.filter((person) => compareScholars(person, candidate) === "same");
+  const explicit = possible.filter((person) => person.subscriptionId === candidate.subscriptionId);
+  if (explicit.length === 1) return explicit[0];
+  return possible.length === 1 ? possible[0] : undefined;
+}
+
+function mergeProfileWorks(works: ScholarWork[], previous: ScholarWork[] = []) {
+  const seen = new Set<string>();
+  return [...works, ...previous].filter((work) => {
+    const doi = articleDoi(work.doi);
+    const key = doi ? "doi:" + doi : "id:" + work.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
+}
+
+function authorConflict(scholar: Scholar, author: ArticleAuthor) {
+  // An unrelated coauthor's ORCID says nothing about the matched author.
+  const shared = (author.openAlexId && scholar.openAlexIds.includes(author.openAlexId)) ||
+    (author.semanticScholarId && scholar.semanticScholarIds?.includes(author.semanticScholarId));
+  return shared && compareScholars(scholar, {
+    orcid: author.orcid,
+    externalIds: { openAlex: author.openAlexId, semanticScholar: author.semanticScholarId },
+  }) === "conflict";
+}
+
+function associateArticles(feed: FeedResponse | null, subscriptions: Subscriptions) {
+  const scholars = new Map(subscriptions.scholar.map((person) => [person.subscriptionId, person]));
+  const described = new Map(feed?.scholars?.map((person) => [person.subscriptionId, person]));
+  const byScholar = new Map<string, Article[]>();
+  const fresh = new Set<Article>();
+  const review = new Set<Article>();
+  for (const article of feed?.items || []) {
+    const assigned = new Set<string>();
+    for (const match of article.matches) {
+      if (match.kind === "journal") {
+        const journal = journalForMatch(subscriptions.journal, match);
+        if (journal && publicationIsAfterFollow(articlePublication(article), safeTimestamp(journal.followedAt))) {
+          fresh.add(article);
+        }
+        continue;
+      }
+      if (match.kind !== "scholar") continue;
+      let scholar: Scholar | undefined;
+      if (match.subscriptionId) {
+        scholar = scholars.get(match.subscriptionId);
+        if (!scholar) continue;
+        const previous = described.get(match.subscriptionId);
+        if (previous && compareScholars(previous, scholar) === "conflict") {
+          review.add(article);
+          continue;
+        }
+      } else {
+        // A legacy name can locate a candidate but cannot prove authorship.
+        const label = normalizeScholarName(match.label);
+        const candidates = subscriptions.scholar.filter((person) =>
+          [person.label, ...(person.aliases || [])].some((name) => normalizeScholarName(name) === label));
+        if (candidates.length === 1 && article.authors.some((author) =>
+          compareScholars(candidates[0], {
+            orcid: author.orcid,
+            externalIds: { openAlex: author.openAlexId, semanticScholar: author.semanticScholarId },
+          }) === "same")) scholar = candidates[0];
+      }
+      if (!scholar || scholar.identityNeedsReview || article.authors.some((author) => authorConflict(scholar, author))) {
+        review.add(article);
+        continue;
+      }
+      const id = scholar.subscriptionId;
+      if (assigned.has(id)) continue;
+      assigned.add(id);
+      const entries = byScholar.get(id) || [];
+      entries.push(article);
+      byScholar.set(id, entries);
+      if (publicationIsAfterFollow(articlePublication(article), safeTimestamp(scholar.followedAt))) {
+        fresh.add(article);
+      }
+    }
+  }
+  return { byScholar, fresh, review };
 }
 
 function defaultLocalData(): LocalData {
@@ -589,29 +631,6 @@ function defaultLocalData(): LocalData {
     translations: {},
     scholarProfiles: {},
   };
-}
-
-function cleanExternalId(value: unknown, prefix?: RegExp) {
-  if (typeof value !== "string") return "";
-  const id = value.trim().split("/").filter(Boolean).at(-1) || "";
-  return !prefix || prefix.test(id) ? id : "";
-}
-
-function cleanOrcid(value: unknown) {
-  if (typeof value !== "string") return "";
-  const id = value
-    .trim()
-    .replace(/^https?:\/\/orcid\.org\//i, "")
-    .toUpperCase();
-  return /^\d{4}-\d{4}-\d{4}-[\dX]{4}$/.test(id) ? id : "";
-}
-
-function normalizeScholarName(value: string) {
-  return value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, "")
-    .toLowerCase();
 }
 
 function formatScholarDisplayName(value: string) {
@@ -1296,10 +1315,12 @@ function safeLocalData(value: unknown): LocalData {
   const data = value as Partial<LocalData>;
   const subscriptions = safeSubscriptions(data.subscriptions);
   const states = safeArticleStates(data.states);
+  const archive = safeArticleArchive(data.articleArchive);
   const feed = migrateFeedKeywordMatches(
     safeFeed(data.feed),
     subscriptions.keyword,
   );
+  if (feed) feed.items = reuseArchivedArticleIds(feed.items, archive);
   return {
     version: 8,
     revision:
@@ -1310,7 +1331,7 @@ function safeLocalData(value: unknown): LocalData {
     states,
     articleArchive: reconcileArticleArchive(
       states,
-      safeArticleArchive(data.articleArchive),
+      archive,
       feed,
     ),
     feed,
@@ -1484,6 +1505,7 @@ export default function Home() {
   const [searching, setSearching] = useState(false);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
   const [queryVariants, setQueryVariants] = useState<string[]>([]);
+  const [attemptedQueries, setAttemptedQueries] = useState<string[]>([]);
   const [localSettings, setLocalSettings] = useState<LocalSettingsStatus>({
     openAlexConfigured: false,
   });
@@ -1920,6 +1942,7 @@ export default function Home() {
           results?: SearchResult[];
           warnings?: string[];
           queryVariants?: string[];
+          attemptedQueries?: string[];
           openAlexConfigured?: boolean;
           semanticScholarConfigured?: boolean;
         };
@@ -1927,10 +1950,11 @@ export default function Home() {
           setSearchResults(data.results || []);
           setSearchWarnings(data.warnings || []);
           setQueryVariants(data.queryVariants || []);
+          setAttemptedQueries(data.attemptedQueries || []);
           if (typeof data.openAlexConfigured === "boolean") {
             setLocalSettings((current) => ({
               ...current,
-              openAlexConfigured: data.openAlexConfigured,
+              openAlexConfigured: Boolean(data.openAlexConfigured),
             }));
           }
           if (typeof data.semanticScholarConfigured === "boolean") {
@@ -1949,6 +1973,7 @@ export default function Home() {
           setSearchResults([]);
           setSearchWarnings(["暂时无法连接公开学术索引。"]);
           setQueryVariants([]);
+          setAttemptedQueries([]);
         }
       } finally {
         if (searchRequestRef.current === requestId) setSearching(false);
@@ -2048,6 +2073,11 @@ export default function Home() {
       if (!data) throw new Error("feed unavailable");
       // Feed results describe a check. Only explicit follow operations write
       // subscriptions, including during startup and provider degradation.
+      const previous = localDataRef.current;
+      data.items = reuseArchivedArticleIds(data.items, {
+        ...Object.fromEntries((previous.feed?.items || []).map((item) => [item.id, item])),
+        ...previous.articleArchive,
+      });
       setFeed(data);
       if (!scholar) overviewFeedRef.current = data;
       setAttemptCoverage(data.coverage || []);
@@ -2098,52 +2128,8 @@ export default function Home() {
     persistLocalData({ subscriptions: next }, undefined, { message });
   }
 
-  function cachedProfileMatches(
-    candidate: SearchResult,
-    query: SearchResult | Scholar,
-  ) {
-    const candidateOrcid = cleanOrcid(candidate.orcid);
-    const queryOrcid = cleanOrcid(query.orcid);
-    if (candidateOrcid && queryOrcid && candidateOrcid !== queryOrcid) {
-      return false;
-    }
-    if (candidateOrcid && candidateOrcid === queryOrcid) return true;
-    if (
-      (candidate.openAlexIds || []).some((id) =>
-        (query.openAlexIds || []).includes(id),
-      )
-    ) {
-      return true;
-    }
-    if (
-      (candidate.semanticScholarIds || []).some((id) =>
-        (query.semanticScholarIds || []).includes(id),
-      )
-    ) {
-      return true;
-    }
-    if (
-      candidate.candidateId &&
-      "candidateId" in query &&
-      candidate.candidateId === query.candidateId
-    ) {
-      return true;
-    }
-    return (
-      normalizeScholarName(candidate.label) ===
-        normalizeScholarName(query.label) &&
-      Boolean(
-        candidate.institutionalProfileUrl &&
-          candidate.institutionalProfileUrl ===
-            query.institutionalProfileUrl,
-      )
-    );
-  }
-
   function findCachedProfile(result: SearchResult | Scholar) {
-    return Object.values(localDataRef.current.scholarProfiles).find(
-      (item) => cachedProfileMatches(item.candidate, result),
-    );
+    return resolveProfile(localDataRef.current.scholarProfiles, result).profile;
   }
 
   function saveCachedProfile(
@@ -2152,43 +2138,42 @@ export default function Home() {
     updatedAt = new Date().toISOString(),
     complete = true,
   ) {
-    const existing = findCachedProfile(candidate);
-    const sourceWorks = complete
-      ? works
-      : [...works, ...(existing?.works || [])];
-    const mergedWorks = sourceWorks.filter(
-      (work, index, all) =>
-        all.findIndex(
-          (item) =>
-            (work.doi && item.doi === work.doi) ||
-            item.id === work.id ||
-            (item.title.toLowerCase() === work.title.toLowerCase() &&
-              item.year === work.year),
-        ) === index,
-    );
-    const key = scholarIdentityKey(candidate);
-    const retainedProfiles = Object.fromEntries(
-      Object.entries(localDataRef.current.scholarProfiles).filter(
-        ([storedKey, profile]) =>
-          storedKey === key ||
-          !cachedProfileMatches(profile.candidate, candidate),
-      ),
-    );
-    const nextProfiles = {
-      ...retainedProfiles,
-      [key]: {
-        candidate: {
-          ...(existing?.candidate || {}),
-          ...candidate,
-          representativeWorks: mergedWorks.slice(0, 100),
-        },
-        works: mergedWorks.slice(0, 1000),
-        updatedAt,
-        complete,
+    const profiles = localDataRef.current.scholarProfiles;
+    const match = resolveProfile(profiles, candidate);
+    const key = match.key || scholarIdentityKey(candidate);
+    const existing = match.profile;
+    if (match.ambiguous || (profiles[key] && !existing)) {
+      setError("已有档案与当前身份不一致，请核对。原档案已保留。");
+      return;
+    }
+    // An index may omit earlier works or a secondary identifier. Keep that
+    // evidence on the original record and allow another lookup in that case.
+    const mergedWorks = mergeProfileWorks(works, existing?.works);
+    const old = existing?.candidate;
+    const retain = (fresh: string[] = [], prior: string[] = []) => [...new Set([...fresh, ...prior])];
+    const openAlexIds = retain(candidate.openAlexIds, old?.openAlexIds);
+    const semanticScholarIds = retain(candidate.semanticScholarIds, old?.semanticScholarIds);
+    const partial = !complete || mergedWorks.length > works.length ||
+      openAlexIds.length > (candidate.openAlexIds?.length || 0) ||
+      semanticScholarIds.length > (candidate.semanticScholarIds?.length || 0);
+    const profile = {
+      candidate: {
+        ...old,
+        ...candidate,
+        openAlexIds,
+        semanticScholarIds,
+        orcid: candidate.orcid || old?.orcid,
+        verifiedWorkDois: retain(candidate.verifiedWorkDois, old?.verifiedWorkDois),
+        representativeWorks: mergedWorks.slice(0, 100),
       },
+      works: mergedWorks,
+      updatedAt,
+      complete: !partial,
     };
+    const nextProfiles = { ...profiles, [key]: profile };
     setScholarProfiles(nextProfiles);
     persistLocalData({ scholarProfiles: nextProfiles });
+    return profile;
   }
 
   function updateArticle(
@@ -2308,19 +2293,8 @@ export default function Home() {
     };
   }
 
-  function scholarRecordsMatch(
-    result: SearchResult | Scholar,
-    item: Scholar,
-  ) {
-    const resultOrcid = cleanOrcid(result.orcid);
-    const resultOpenAlex = new Set(result.openAlexIds || []);
-    const resultSemantic = new Set(result.semanticScholarIds || []);
-    if (scholarIdentityKey(item) === scholarIdentityKey(result)) return true;
-    if (resultOrcid && cleanOrcid(item.orcid) === resultOrcid) return true;
-    if (item.openAlexIds.some((id) => resultOpenAlex.has(id))) return true;
-    return (item.semanticScholarIds || []).some((id) =>
-      resultSemantic.has(id),
-    );
+  function scholarRecordsMatch(result: SearchResult | Scholar, item: Scholar) {
+    return compareScholars(result, item) === "same";
   }
 
   function isScholarFollowed(result: SearchResult | Scholar) {
@@ -2335,6 +2309,10 @@ export default function Home() {
       return;
     }
     const scholar = scholarFromResult(result);
+    if (subscriptions.scholar.some((person) => person.subscriptionId === scholar.subscriptionId)) {
+      showError("已有相同的关注标识，身份信息尚待核对。请检查 ORCID 或通过代表作确认。");
+      return;
+    }
     const next = {
       ...subscriptions,
       scholar: [...subscriptions.scholar, scholar],
@@ -2364,9 +2342,7 @@ export default function Home() {
       return;
     }
     followScholar({
-      candidateId: `limited:${name.toLowerCase()}:${
-        scholarInstitution.trim().toLowerCase()
-      }`,
+      candidateId: "manual:" + crypto.randomUUID(),
       label: name,
       value: homepage,
       institution: scholarInstitution.trim() || "单位待确认",
@@ -2386,15 +2362,21 @@ export default function Home() {
   async function openScholarProfile(result: SearchResult) {
     const requestId = profileRequestRef.current + 1;
     profileRequestRef.current = requestId;
-    const cached = findCachedProfile(result);
-    const requestResult = cached?.candidate || result;
+    const { profile: cached, ambiguous } = resolveProfile(localDataRef.current.scholarProfiles, result);
+    const requestResult = result;
     setAddOpen(false);
     setActiveSubscription(null);
     setHistoryScholar(undefined);
     setFilter("scholar");
+    if (ambiguous) {
+      setProfileLoading(false);
+      setProfile({ candidate: result, works: result.representativeWorks || [] });
+      setError("学者身份待核对。多份档案的标识互相冲突，已保留原资料。");
+      return;
+    }
     if (cached) {
       setProfile({
-        candidate: cached.candidate,
+        candidate: { ...cached.candidate, ...requestResult },
         works: cached.works,
       });
       const cachedAt = Date.parse(cached.updatedAt);
@@ -2468,9 +2450,20 @@ export default function Home() {
         candidates?: SearchResult[];
         works?: ScholarWork[];
         needsConfirmation?: boolean;
+        warnings?: string[];
       };
       if (requestId !== profileRequestRef.current) return;
-      if (data.candidate) {
+      if ((data.candidate && (compareScholars(requestResult, data.candidate) !== "same" ||
+            (cached && compareScholars(cached.candidate, data.candidate) !== "same"))) ||
+          (data.needsConfirmation && !data.candidates?.length)) {
+        setProfile({
+          candidate: requestResult,
+          works: cached?.works || requestResult.representativeWorks || [],
+        });
+        setError(["学者身份待核对，已保留原资料。", ...(data.warnings || [])].join(" "));
+        return;
+      }
+      if (data.candidate && !data.needsConfirmation) {
         const enrichedCandidate: SearchResult = {
           ...requestResult,
           ...data.candidate,
@@ -2494,19 +2487,18 @@ export default function Home() {
           ],
         };
         // Viewing a profile updates its cache only. A follow is an explicit action.
-        saveCachedProfile(
-          enrichedCandidate,
-          data.works || enrichedCandidate.representativeWorks || [],
-        );
-        setProfile({
-          candidate: enrichedCandidate,
-          works: data.works || enrichedCandidate.representativeWorks || [],
-        });
+        const works = data.works || enrichedCandidate.representativeWorks || [];
+        const saved = saveCachedProfile(enrichedCandidate, works, undefined, !data.warnings?.length);
+        if (saved && !saved.complete) {
+          setError(["档案仅部分更新，已保留原有资料。", ...(data.warnings || [])].join(" "));
+        }
+        setProfile({ candidate: enrichedCandidate, works: saved?.works || works });
       } else if (data.candidates?.length) {
         setAddKind("scholar");
         setScholarSearchMode("name");
         setAddQuery(requestResult.label);
         setSearchResults(data.candidates);
+        setSearchWarnings(data.warnings || []);
         setAuthorContextName(requestResult.label);
         openAddModal();
       } else {
@@ -2569,6 +2561,7 @@ export default function Home() {
     setSearchResults([]);
     setSearchWarnings([]);
     setQueryVariants([]);
+    setAttemptedQueries([]);
     setAuthorContextName("");
     setManualScholarName("");
     setScholarHomepage("");
@@ -2770,6 +2763,7 @@ export default function Home() {
     }
   }
 
+  const associations = useMemo(() => associateArticles(feed, subscriptions), [feed, subscriptions]);
   const visibleItems = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     const liveArticles = new Map(
@@ -2837,15 +2831,9 @@ export default function Home() {
   const scholarCards = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     return subscriptions.scholar
-      .map((savedScholar) => {
-        const scholar =
-          feed?.scholars?.find(
-            (item) =>
-              item.subscriptionId === savedScholar.subscriptionId,
-          ) || savedScholar;
-        const cachedProfile = Object.values(scholarProfiles).find(
-          (item) => cachedProfileMatches(item.candidate, scholar),
-        );
+      .map((scholar) => {
+        const attributed = associations.byScholar.get(scholar.subscriptionId) || [];
+        const cachedProfile = resolveProfile(scholarProfiles, scholar).profile;
         const cachedArticles = (cachedProfile?.works || []).map(
           (work): Article => ({
             id: work.doi || work.id,
@@ -2860,15 +2848,11 @@ export default function Home() {
             type: "学术成果",
             url: work.url || (work.doi ? `https://doi.org/${work.doi}` : ""),
             abstract: work.abstract,
-            matches: [{ kind: "scholar", label: scholar.label }],
+            matches: [{ kind: "scholar", label: scholar.label, subscriptionId: scholar.subscriptionId }],
           }),
         );
-        const articles = [...(feed?.items || []), ...cachedArticles]
-          .filter(
-            (article) =>
-              !states[article.id]?.ignored &&
-              articleMatchesScholar(article, scholar),
-          )
+        const articles = [...attributed, ...cachedArticles]
+          .filter((article) => !states[article.id]?.ignored)
           .filter(
             (article, index, all) =>
               all.findIndex(
@@ -2881,11 +2865,10 @@ export default function Home() {
             { ...articlePublication(a), id: a.id },
             { ...articlePublication(b), id: b.id },
           ));
-        const newArticleIds = (feed?.items || [])
+        const newArticleIds = attributed
           .filter(
             (article) =>
-              articleMatchesScholar(article, scholar) &&
-              articlePublishedSinceFollow(article, subscriptions) &&
+              publicationIsAfterFollow(articlePublication(article), safeTimestamp(scholar.followedAt)) &&
               !states[article.id]?.read &&
               !states[article.id]?.ignored,
           )
@@ -2925,11 +2908,11 @@ export default function Home() {
         if (b.latest) return 1;
         return a.scholar.label.localeCompare(b.scholar.label);
       });
-  }, [feed, query, scholarProfiles, states, subscriptions]);
+  }, [associations, query, scholarProfiles, states, subscriptions]);
 
   const unreadCount = (feed?.items || []).filter(
     (article) =>
-      articlePublishedSinceFollow(article, subscriptions) &&
+      associations.fresh.has(article) &&
       !states[article.id]?.read &&
       !states[article.id]?.ignored,
   ).length;
@@ -2989,9 +2972,7 @@ export default function Home() {
         )
       : undefined;
   const currentProfileFollowed = profile
-    ? subscriptions.scholar.find(
-        (item) => scholarRecordsMatch(profile.candidate, item),
-      )
+    ? followedProfile(subscriptions.scholar, profile.candidate)
     : currentScholar;
   const normalizedReminderConfig = normalizeReminderFormConfig(reminderConfig);
   const reminderConfigDirty =
@@ -3051,10 +3032,7 @@ export default function Home() {
 
   async function openScholar(scholar: Scholar) {
     const cached = findCachedProfile(scholar);
-    const feedWorks = (feed?.items || [])
-      .filter((article) =>
-        articleMatchesScholar(article, scholar),
-      )
+    const feedWorks = (associations.byScholar.get(scholar.subscriptionId) || [])
       .map((article): ScholarWork => ({
         id: article.id,
         doi: article.doi,
@@ -3480,6 +3458,11 @@ export default function Home() {
           )}
 
           {error && <div className="error-banner" role="alert">{error}</div>}
+          {isScholarOverview && associations.review.size > 0 && (
+            <div className="error-banner" role="status">
+              {associations.review.size} 篇缓存文章的学者归属待核。未确认的关联暂不计入学者卡片，已有收藏仍可查看。
+            </div>
+          )}
           {feed?.warnings?.map((warning) => (
             <div className="error-banner" role="status" key={warning}>{warning}</div>
           ))}
@@ -3765,10 +3748,7 @@ export default function Home() {
                     </article>
                   );
                 }
-                const publishedSinceFollow = articlePublishedSinceFollow(
-                  article,
-                  subscriptions,
-                );
+                const publishedSinceFollow = associations.fresh.has(article);
                 const isExpanded = expanded[article.id];
                 const keywordMatches = article.matches
                   .filter((match) => match.kind === "keyword")
@@ -4003,6 +3983,7 @@ export default function Home() {
                     setSearchResults([]);
                     setSearchWarnings([]);
                     setQueryVariants([]);
+                    setAttemptedQueries([]);
                     setAuthorContextName("");
                     setManualScholarName("");
                     setScholarHomepage("");
@@ -4271,10 +4252,17 @@ export default function Home() {
                   </div>
                 ) : null}
                 {visibleSearching && <p className="search-hint">正在搜索公开学术索引…</p>}
-                {addKind === "scholar" && queryVariants.length > 1 && (
-                  <p className="query-variants">
-                    已同时尝试：{queryVariants.slice(0, 6).join(" · ")}
-                  </p>
+                {addKind === "scholar" && scholarSearchMode === "name" && searchActive && !visibleSearching && (
+                  <>
+                    {attemptedQueries.length > 0 && (
+                      <p className="query-variants">已查询 {attemptedQueries.join(" · ")}</p>
+                    )}
+                    {queryVariants.some(name => !attemptedQueries.includes(name)) && (
+                      <p className="query-variants">
+                        其他写法 {queryVariants.filter(name => !attemptedQueries.includes(name)).join(" · ")}
+                      </p>
+                    )}
+                  </>
                 )}
                 {searchWarnings.map((warning) => (
                   <p className="search-warning" key={warning}>
@@ -4288,9 +4276,11 @@ export default function Home() {
                 )}
                 {!visibleSearching &&
                   addQuery.trim().length >= 2 &&
-                  visibleSearchResults.length === 0 && (
+                  visibleSearchResults.length === 0 && searchWarnings.length === 0 && (
                     <p className="search-hint">
-                      没有找到结果。可补充单位或研究方向，或切换到“按代表作”。
+                      {addKind === "journal"
+                        ? "未找到期刊，请换一种刊名写法或输入 ISSN。"
+                        : "没有找到结果。可补充单位或研究方向，或切换到“按代表作”。"}
                     </p>
                   )}
                 {visibleSearchResults.map((result) =>

@@ -51,6 +51,9 @@ async function open(data, opts = {}) {
     }
     if (path.startsWith('/api/reminders/'))
       return route.fulfill({ json: { version: 1, config: { enabled: false }, credentialConfigured: false, tested: false } });
+    if (path === '/api/search' && opts.searchReply) {
+      return route.fulfill({ json: opts.searchReply });
+    }
     if (path === '/api/search' && opts.add) {
       const name = u.searchParams.get('q'), num = name === 'First' ? 81 : 82;
       return route.fulfill({ json: { results: [{ label: name, value: 'A' + num, openAlexIds: ['A' + num], candidateId: 'openalex:A' + num, institution: 'Institution ' + num, trackingStatus: 'verified', sources: ['OpenAlex'], representativeWorks: [] }] } });
@@ -367,6 +370,245 @@ test('D05 filter namesakes independently, preserve the other journal and move fo
     assert.equal(data.articleArchive.p2.matches[0].subscriptionId, issues[1].issn);
     assert.equal(data.translations.p2, d.translations.p2);
   }
+});
+
+test('S01 reversed namesakes and a coauthored article use only each card’s own date and flags', async () => {
+  const d = fixture(2, 1);
+  const [early, late] = d.subscriptions.scholar;
+  early.label = late.label = 'Same Name';
+  early.institution = 'Earlier';
+  late.institution = 'Later';
+  late.followedAt = '2026-09-15T00:00:00.000Z';
+  d.subscriptions.scholar.reverse();
+  const by = s => ({ kind: 'scholar', label: 'Same Name', subscriptionId: s.subscriptionId });
+  d.feed.items = [
+    { ...article(1), matches: [by(early), by(late)] },
+    { ...article(2), publishedAt: '2026-10-01', matches: [by(late)] },
+    { ...article(3), publishedAt: '2026-01-01', publishedPrecision: 'year', matches: [by(late)] },
+  ];
+  const p = await open(d);
+  const cards = p.locator('.scholar-card');
+  for (const name of ['Earlier', 'Later']) {
+    const card = cards.filter({ hasText: name });
+    assert.equal(await card.getByText('1 篇关注后未读新文章').count(), 1);
+  }
+  await action(() => cards.filter({ hasText: 'Later' }).getByRole('button', { name: /全部标为已读/ }).click());
+  const latest = await restart();
+  assert.deepEqual(Object.keys(latest.states), ['p2']);
+  assert.ok(latest.states.p2.read);
+  assert.equal(await cards.filter({ hasText: 'Earlier' }).getByRole('button', { name: /全部标为已读/ }).count(), 1);
+});
+
+for (const evidence of ['none', 'matching author', 'conflicting author', 'another subscription']) {
+  test('S01 old match with ' + evidence + ' is safely attributed or marked for review', async () => {
+    const d = fixture(1), a = structuredClone(article(1));
+    if (evidence === 'another subscription') a.matches[0].subscriptionId = 'openalex:A999';
+    else delete a.matches[0].subscriptionId;
+    if (evidence.includes('author')) a.authors[0].openAlexId = evidence === 'matching author' ? 'A1' : 'A99';
+    d.feed.items = [a];
+    d.states.p1 = { saved: true };
+    const p = await open(d);
+    const card = p.locator('.scholar-card');
+    assert.equal((await card.innerText()).includes(a.title), evidence === 'matching author');
+    if (evidence === 'none' || evidence === 'conflicting author') {
+      assert.ok(await p.getByText(/归属待核/).first().isVisible());
+    }
+    await p.getByRole('button', { name: /已收藏/ }).first().click();
+    assert.ok(await p.getByRole('heading', { name: a.title }).isVisible());
+    assert.ok((await disk()).states.p1.saved);
+  });
+}
+
+for (const conflict of [true, false]) {
+  test('S01 a cached author at position 41 ' + (conflict ? 'contradicts the matched identity' : 'is an unrelated coauthor'), async () => {
+    const d = fixture(1), a = structuredClone(article(1));
+    d.subscriptions.scholar[0].orcid = '0000-0002-1825-0097';
+    a.authors = seq(40, i => ({ name: 'Other ' + i }));
+    a.authors.push({ name: 'Person 1', openAlexId: conflict ? 'A1' : 'A99', orcid: '0000-0001-5109-3700' });
+    d.feed.items = [a];
+    const p = await open(d);
+    const card = p.locator('.scholar-card');
+    assert.equal((await card.innerText()).includes(a.title), !conflict);
+    assert.equal(await card.getByRole('button', { name: /全部标为已读/ }).count(), conflict ? 0 : 1);
+    assert.equal((await restart()).feed.items[0].authors.length, 41);
+  });
+}
+
+test('S01 an earlier feed snapshot cannot restore an old label or follow date', async () => {
+  const d = fixture(1);
+  d.feed.scholars = structuredClone(d.subscriptions.scholar);
+  Object.assign(d.subscriptions.scholar[0], { label: 'Renamed Scholar', followedAt: '2026-08-03T00:00:00Z' });
+  d.feed.items = [article(1)];
+  const p = await open(d);
+  const card = p.locator('.scholar-card');
+  assert.equal(await card.locator('h2').innerText(), 'Renamed Scholar');
+  assert.ok((await card.innerText()).includes('Fieldwork 1'));
+  assert.equal(await card.getByRole('button', { name: /全部标为已读/ }).count(), 0);
+});
+
+for (const conflict of ['same homepage', 'same provider ID']) {
+  test('S02 cached profile conflict via ' + conflict + ' cannot replace current identity', async () => {
+    const d = fixture(1);
+    const s = d.subscriptions.scholar[0];
+    Object.assign(s, { label: 'Alex Lee', institutionalProfileUrl: 'https://example.invalid/people',
+      orcid: conflict === 'same provider ID' ? '0000-0002-1825-0097' : undefined });
+    const other = { ...s, candidateId: 'openalex:A2', subscriptionId: 'openalex:A2',
+      openAlexIds: ['A2'], orcid: '0000-0001-5109-3700' };
+    if (conflict === 'same provider ID') {
+      other.openAlexIds = ['A1'];
+      other.candidateId = other.subscriptionId = s.subscriptionId;
+    }
+    d.scholarProfiles[other.candidateId] = {
+      candidate: other, works: [{ id: 'other', title: 'Unrelated fieldwork', year: 2026 }],
+      updatedAt: new Date().toISOString(), complete: true,
+    };
+    const p = await open(d);
+    assert.equal(await p.getByText('Unrelated fieldwork').count(), 0);
+    const result = p.waitForRequest(r => r.url().includes('/api/scholar-profile?'));
+    await p.getByRole('button', { name: '查看 Alex Lee 的全部发表' }).click();
+    const params = new URL((await result).url()).searchParams;
+    assert.equal(params.get('openAlexId'), 'A1');
+    assert.equal(params.get('orcid') || undefined, s.orcid);
+    await p.locator('.scholar-profile, [role="dialog"], [role="alert"]').first().waitFor();
+    assert.equal(await p.getByText('Unrelated fieldwork').count(), 0);
+    assert.equal((await disk()).scholarProfiles[other.candidateId].works[0].id, 'other');
+  });
+}
+
+test('S02 ambiguous cached identities cannot be bridged by a shared author ID', async () => {
+  const d = fixture(1), s = d.subscriptions.scholar[0];
+  for (const orcid of ['0000-0002-1825-0097', '0000-0001-5109-3700']) {
+    const key = 'orcid:' + orcid;
+    d.scholarProfiles[key] = {
+      candidate: { ...s, orcid, candidateId: key, subscriptionId: key },
+      works: [{ id: key, title: 'Other work ' + orcid, year: 2026 }],
+      complete: true, updatedAt: new Date().toISOString(),
+    };
+  }
+  const p = await open(d);
+  assert.equal(await p.locator('.scholar-card').getByText(/Other work/).count(), 0);
+  await p.getByRole('button', { name: /查看 .* 的全部发表/ }).click();
+  await p.getByText(/身份.*核对/).first().waitFor({ timeout: 3000 });
+  assert.equal(await p.getByText(/Other work/).count(), 0);
+  assert.deepEqual(Object.keys((await restart()).scholarProfiles).sort(), Object.keys(d.scholarProfiles).sort());
+});
+
+test('S02 an explicit second follow wins over another match for the same provider ID', async () => {
+  const d = fixture(2);
+  Object.assign(d.subscriptions.scholar[1], { openAlexIds: ['A1'], label: 'Second' });
+  const first = d.subscriptions.scholar[0];
+  d.scholarProfiles[first.subscriptionId] = {
+    candidate: { ...first, candidateId: first.subscriptionId },
+    works: [{ id: 'w', title: 'Shared profile', year: 2024 }],
+    updatedAt: new Date().toISOString(), complete: true,
+  };
+  const p = await open(d);
+  await p.getByRole('button', { name: '查看 Second 的全部发表' }).click();
+  await action(() => p.locator('.scholar-profile-actions').getByRole('button', { name: '取消关注' }).click());
+  assert.deepEqual((await restart()).subscriptions.scholar.map(s => s.subscriptionId), [first.subscriptionId]);
+});
+
+test('S02 manual profile key survives legacy normalization without a shared homepage', async () => {
+  const d = fixture(1), person = d.subscriptions.scholar[0];
+  Object.assign(person, { subscriptionId: 'manual:own', openAlexIds: [], trackingStatus: 'limited' });
+  d.scholarProfiles[person.subscriptionId] = {
+    candidate: { label: 'Former name', candidateId: person.subscriptionId, institution: 'Sample' },
+    works: [{ id: 'w', title: 'Own archived work', year: 2024 }],
+    updatedAt: new Date().toISOString(), complete: true,
+  };
+  const p = await open(d);
+  assert.match(await p.locator('.scholar-card').innerText(), /Own archived work/);
+});
+
+test('S03 same-year same-title works and a long existing profile survive a new follow', async () => {
+  const d = fixture(0);
+  const candidate = { candidateId: 'openalex:A81', label: 'First', value: 'A81', openAlexIds: ['A81'],
+    institution: 'Institute', trackingStatus: 'verified', sources: ['OpenAlex'] };
+  const works = seq(1001, i => ({ id: 'W' + i, title: 'Prior ' + i, year: 2022 }));
+  d.scholarProfiles[candidate.candidateId] = {
+    candidate, works, updatedAt: new Date().toISOString(), complete: true,
+  };
+  const additions = ['a', 'b'].map(id => ({ id, title: 'Annual', doi: '10.1234/' + id, year: 2025 }));
+  const p = await open(d, { searchReply: { results: [{ ...candidate, representativeWorks: additions }] } });
+  await p.getByRole('button', { name: '添加关注项' }).click();
+  await p.locator('.add-search input').fill('First');
+  await p.locator('.scholar-result-actions .primary-button').first().click();
+  await until(async () => (await disk()).feed.coverage.length > 0);
+  const profiles = Object.values((await restart()).scholarProfiles);
+  assert.equal(profiles.length, 1);
+  assert.equal(profiles[0].works.length, 1003);
+  assert.deepEqual(profiles[0].works.map(w => w.id).sort(), [...works, ...additions].map(w => w.id).sort());
+});
+
+test('S02 incomplete profile refresh preserves prior evidence and does not cache a full success', async () => {
+  const d = fixture(1), s = d.subscriptions.scholar[0];
+  Object.assign(s, { subscriptionId: 'openalex:A123', openAlexIds: ['A123'], label: 'Alex Lee' });
+  d.scholarProfiles[s.subscriptionId] = {
+    candidate: { ...s, candidateId: s.subscriptionId, semanticScholarIds: ['909'] },
+    works: [{ id: 'old', title: 'Field notes', year: 2023 }],
+    updatedAt: '2025-01-01T00:00:00Z', complete: true,
+  };
+  const p = await open(d);
+  await action(() => p.getByRole('button', { name: '查看 Alex Lee 的全部发表' }).click());
+  const profiles = Object.values((await restart()).scholarProfiles);
+  assert.equal(profiles.length, 1);
+  assert.deepEqual(profiles[0].works.map(w => w.id), ['old']);
+  assert.deepEqual(profiles[0].candidate.semanticScholarIds, ['909']);
+  assert.equal(profiles[0].complete, false);
+  assert.equal(await p.getByText('Field notes', { exact: true }).count(), 1);
+});
+
+test('S03 archived title keys stay with the original author across refresh, absence and restart', async (t) => {
+  const d = fixture(0, 1);
+  const item = {
+    ...article(1), title: 'Notes', id: 'notes', authors: [{ name: 'Lee', openAlexId: 'A9' }],
+    matches: [{ kind: 'journal', label: 'Journal 1', subscriptionId: '1000-0001' }],
+  };
+  d.feed.items = [item];
+  d.articleArchive.notes = item;
+  d.states.notes = { read: true, saved: true };
+  d.translations.notes = '保留第一位作者的译文';
+  const authors = ['A8', 'A9'];
+  const p = await open(d);
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    if (new URL(input.url || input).hostname !== 'api.openalex.org') return original(input, init);
+    return Response.json({ results: authors.map(id => ({
+      title: 'Notes', publication_date: item.publishedAt,
+      authorships: [{ author: { id, display_name: 'Lee' } }],
+    })) });
+  });
+  let previous;
+  for (const present of [true, false, true]) {
+    authors.splice(0, authors.length, ...(!present ? ['A8'] : previous ? ['A9', 'A8'] : ['A8', 'A9']));
+    await action(() => refresh(p));
+    const data = await restart();
+    const by = id => data.feed.items.find(a => a.authors[0].openAlexId === id);
+    assert.equal(data.feed.items.length, authors.length);
+    assert.equal(by('A9')?.id, present ? 'notes' : undefined);
+    const otherId = by('A8').id;
+    assert.notEqual(otherId, 'notes');
+    if (previous) assert.equal(previous, otherId);
+    previous = otherId;
+    assert.ok(data.states.notes.read && data.states.notes.saved);
+    assert.equal(data.translations.notes, d.translations.notes);
+    assert.ok(!data.states[otherId] && !data.translations[otherId]);
+    assert.equal(data.articleArchive.notes.authors[0].openAlexId, 'A9');
+  }
+});
+
+test('S02 generated names are not advertised as successfully queried', async () => {
+  const p = await open(fixture(0), { searchReply: {
+    queryVariants: ['Li Ming', 'Ming Li', 'Li M'], attemptedQueries: ['Ming Li'], results: [],
+  } });
+  await p.getByRole('button', { name: '添加关注项' }).click();
+  await p.locator('.add-search input').fill('Li Ming');
+  const variants = p.locator('.query-variants');
+  await variants.first().waitFor();
+  const content = await variants.allInnerTexts();
+  assert.ok(content.includes('已查询 Ming Li'), content);
+  assert.ok(content.some(text => text.includes('其他写法') && text.includes('Li M')));
+  assert.ok(!content.some(text => text.includes('已同时尝试')));
 });
 
 test('S01 no cross-card hits or actions for namesakes', async () => {
@@ -827,6 +1069,8 @@ test('S02 opening scholar with conflicting ORCID preserves followed identity', a
   assert.equal(after.orcid, who.orcid);
   assert.equal(after.subscriptionId, who.subscriptionId);
   assert.equal(after.followedAt, who.followedAt);
+  assert.deepEqual((await disk()).scholarProfiles, {});
+  assert.ok(await p.getByRole('alert').filter({ hasText: /冲突|核对|矛盾/ }).first().isVisible());
 });
 
 test('Q03 long lists stay reachable at narrow widths and restore focus', async () => {

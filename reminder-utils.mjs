@@ -184,12 +184,12 @@ export function sanitizeArticle(value) {
       ? value.keywords.slice(0, 30).map((item) => cleanString(item, 160)).filter(Boolean)
       : [],
     matches: Array.isArray(value.matches)
-      ? value.matches.slice(0, 20).map((match) => ({
+      ? value.matches.map((match) => ({
           kind: ["journal", "scholar", "keyword"].includes(match?.kind) ? match.kind : "scholar",
           label: cleanString(match?.label, 300),
           subscriptionId: cleanString(match?.subscriptionId, 300),
           terms: Array.isArray(match?.terms)
-            ? match.terms.slice(0, 20).map((item) => cleanString(item, 120)).filter(Boolean)
+            ? match.terms.map((item) => cleanString(item, 120)).filter(Boolean)
             : [],
         }))
       : [],
