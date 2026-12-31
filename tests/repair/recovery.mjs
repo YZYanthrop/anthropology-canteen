@@ -805,3 +805,61 @@ test("D07 nested malformed legacy patch cannot silently drop existing maps", asy
     assert.equal(await utf8(f.file), bytes);
   }
 });
+
+test("native launcher markers remain visible in the runtime response", async (t) => {
+  const f = await fixture(t);
+  const request = await f.client();
+  const response = await request("GET", undefined, "/api/runtime-status");
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  const { packageRoot } = JSON.parse(body);
+  assert.ok(body.includes('"app": "anthropology-canteen"'), "Mac port discovery marker");
+  assert.ok(body.includes('"packageRoot": ' + JSON.stringify(packageRoot)), "VBS and Mac package marker");
+  assert.equal(packageRoot, f.root);
+});
+
+for (const outcome of ["incomplete", "committed", "success"]) {
+  test("preserve transaction result when removing its lock fails: " + outcome, async (t) => {
+    const { installFileTransaction, migrationRecoveryStatus } = await import("../../reminder-utils.mjs");
+    const f = await fixture(t);
+    const lock = join(f.data, ".migration-write.lock");
+    const realRmdir = fs.rmdir;
+    let denied = false;
+    const release = Object.assign(new Error("lock removal denied"), { code:"EACCES" });
+    const first = f.file, second = join(f.data, "other.json");
+    await writeFile(first, "old");
+    await writeFile(second, "old");
+    t.mock.method(fs, "rmdir", async (p,...args) => {
+      if (p !== lock) return realRmdir(p,...args);
+      denied = true;
+      throw release;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(installFileTransaction([first,second].map(destination =>
+        ({destination, bytes:Buffer.from("new")})), {
+        checkpoint(event,index) {
+          if (outcome === "incomplete" && ((event === "replace" && index === 1) || event === "restore")) {
+            throw Object.assign(new Error("replacement or restore denied"), {code:"EACCES"});
+          }
+          if (outcome === "committed" && event === "cleanup") throw new Error("cleanup denied");
+        },
+      }), error => {
+        assert.equal(denied, true);
+        if (outcome === "success") return error === release;
+        assert.equal(error.recovery, outcome);
+        assert.equal(error.code, outcome === "incomplete" ? "EACCES" : "MIGRATION_CLEANUP_REQUIRED");
+        assert.equal(error.lockReleaseError, release);
+        return true;
+      });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    const status = await migrationRecoveryStatus(f.data);
+    assert.equal(status.blocked, outcome === "incomplete");
+    assert.equal(Boolean(status.cleanupPending), outcome === "committed");
+    assert.equal(await utf8(first), "new");
+    assert.equal(await utf8(second), outcome === "incomplete" ? "old" : "new");
+  });
+}

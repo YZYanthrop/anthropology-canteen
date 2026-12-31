@@ -160,19 +160,22 @@ if (mode === "serve") {
       const rejected = async () => assert.rejects(request("reminders/credential", "DELETE"),
         /reminders\/credential 500 /);
       if (process.platform === "win32") {
-        const command = "$ErrorActionPreference='Stop';$s=[IO.File]::Open($env.PROBE_FILE,'Open','Read','Read');" +
+        const command = "$ErrorActionPreference='Stop';$s=[IO.File]::Open($env:PROBE_FILE,'Open','Read','Read');" +
           "try{[Console]::WriteLine('locked');[void][Console]::ReadLine()}finally{$s.Dispose()}";
         const holder = spawn("powershell.exe", ["-NoProfile","-NonInteractive","-Command",command],
           { windowsHide:true, env:{...env,PROBE_FILE:vault.reminderSecretFile(root)} });
-        const exit = once(holder, "exit");
+        let details = "";
+        holder.stderr.on("data", chunk => { details += chunk; });
+        const exit = once(holder, "close");
         try {
           const message = await Promise.race([once(holder.stdout,"data"),exit.then(() => [])]);
-          assert.equal(message[0]?.toString().trim(),"locked");
+          assert.equal(message[0]?.toString().trim(),"locked",details || "Test file lock unavailable");
           await rejected();
         } finally {
           holder.stdin.end("\n");
-          assert.equal((await exit)[0],0);
+          await exit;
         }
+        assert.equal((await exit)[0],0,details || "Test file lock release failed");
       } else {
         const helper = join(root,"tools","anthropology-canteen-keychain");
         const permissions = (await stat(helper)).mode & 0o777;

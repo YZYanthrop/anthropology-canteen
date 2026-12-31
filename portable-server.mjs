@@ -127,8 +127,8 @@ async function readRequestBody(request) {
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
 
-function jsonResponse(data, init = {}) {
-  return new Response(JSON.stringify(data), {
+function jsonResponse(data, init = {}, indent) {
+  return new Response(JSON.stringify(data, null, indent), {
     ...init,
     headers: {
       "cache-control": "no-store",
@@ -2294,6 +2294,8 @@ function handleRuntimeStatus(url, method, autoClose) {
           packageRoot: root,
           sessionToken: runtimeSessionToken,
         },
+    {},
+    2, // VBS and macOS launchers look for literal, spaced app and packageRoot fields.
   );
 }
 

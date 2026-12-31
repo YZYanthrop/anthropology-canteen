@@ -676,13 +676,27 @@ export async function withDirectoryLock(lock, callback, timeoutMs = 15000) {
     void utimes(lock, now, now).catch(() => undefined);
   }, 30_000);
   heartbeat.unref();
+  let failed = false, primary;
   try {
     return await callback();
+  } catch (error) {
+    failed = true;
+    primary = error;
+    throw error;
   } finally {
     clearInterval(heartbeat);
-    if ((await optionalBytes(ownerPath))?.toString("utf8") === owner) {
-      await unlink(ownerPath);
-      await removeEmptyLock(lock);
+    try {
+      if ((await optionalBytes(ownerPath))?.toString("utf8") === owner) {
+        await unlink(ownerPath);
+        await removeEmptyLock(lock);
+      }
+    } catch (releaseError) {
+      // Losing directory access can break both migration and lock cleanup.
+      // Keep the original recovery disposition for the caller.
+      if (!failed) throw releaseError;
+      if (primary instanceof Error && Object.isExtensible(primary) && !Object.hasOwn(primary, "lockReleaseError")) {
+        Object.defineProperty(primary, "lockReleaseError", { value: releaseError });
+      }
     }
   }
 }
