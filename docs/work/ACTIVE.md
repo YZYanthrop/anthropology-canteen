@@ -1,6 +1,6 @@
 # Active work packet
 
 - Status: In progress
-- [候选计划](../plans/v1.3.6-candidate.md) · [发布准备](../handoffs/v1.3.6-readiness.md) · [验收矩阵](../handoffs/v1.3.6-verification.md) · [变更与迁移回退](../releases/v1.3.6-candidate.md)
-- 独立分支 `codex/v1.3.6-candidate` 保留。受测源码 `7c67d7537cd5955215d728fe0a9ecdf9e5645d13`，基线 d72bd13。Windows [原包定向复验](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/53046290114)用工具提交 4395a50 补齐启动检查。三端候选自动验收完成，原包在 `release/v1.3.6-candidate-7c67d75/`。原始证据在 `outputs/v1.3.6-candidate/`。交接提交仅更新文档。
-- 仍需隔离交互账户完成真实 UAC 取消。其余人工限制详见矩阵。等待用户发行决定，未批准发布、合并、打标签、签名公证或付费。保留 v1.3.4 r1 的六个公开文件、原标签及 main。
+- [1.3.6 正式发行](../plans/v1.3.6-release.md) · [候选验收](../handoffs/v1.3.6-verification.md) · [准备报告](../handoffs/v1.3.6-readiness.md)
+- 用户已批准在独立账户真实 UAC 及发行门槛满足后按顺序合并、预检、创建新标签和正式发布。工作区 `codex/v1.3.6-release` 从 `95a6fae` 建立，候选源码 `7c67d75`、复验工具 `4395a50` 保留。
+- 当前门槛为 Windows 独立测试桌面手动取消新建及更新，并验证注册、无意外执行及清理。未取得本版记录前不改 main、标签或公开发行。不得改动个人资料及日用提醒，不签名、公证或付费。

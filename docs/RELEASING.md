@@ -1,12 +1,18 @@
 # 版本与发布流程
 
+## 1.3.6 正式发行准备
+
+用户已批准[正式发行流程](plans/v1.3.6-release.md)，前提是完成独立账户真实 Windows UAC 和各阶段发行门槛。该批准覆盖后续合并 main、推送、创建新标签和按规程发布，不授权改写旧版本、签名、公证或付费。候选交付时的授权状态见历史交接。
+
+UAC 测试工具和个人日志不属于发行附件。按[独立桌面测试说明](../packaging/windows/reissue-acceptance/UAC-KIT.md)用已验收 Windows 原包生成测试工具，核验测试包、手工观察和精简结果文件。仅在独立测试账户上运行真实检查，清理记录必须完整。验收包自检成功不代表曾出现 UAC 对话框。
+
 ## 1.3.6 非发布候选
 
 [候选计划](plans/v1.3.6-candidate.md)只授权 codex/v1.3.6-candidate。沿用 portable-release.yml 的分支及 execution.json 变更入口，复用 reissue-v134.yml 的三平台验收流程。只读 contents/actions。build 模式要求当前提交、三平台和完整检查。retest 模式必须核对原始运行、分支、产品 SHA、传输摘要、ZIP 和 sidecar。只用 -Candidate 或 --candidate，包名带 -candidate，candidate.json 标记 unpublished-candidate。临时工作流产物保留 30 天。此流程不授予发布权限，正式版仍须遵循下方正常发布流程。
 
 仅在单独 Windows 原包复验时可设置 windowsSmokeOnly=true，需指定原始产品提交、已结束的构建运行及空的 macSuites。原包基础、ACL 前置、完整启动检查和独立清理缺一不可。复验的 selectedRequirementsPassed 不等于完整 40 项通过或正式发行授权。
 
-[候选原包验收已完成](handoffs/v1.3.6-readiness.md)。保留 `7c67d75` 的三个内部 ZIP 与各自摘要。需另行完成隔离账户真实 UAC 取消及明确发行授权，不能直接将带内部标识的候选 ZIP 改名发布。
+[候选原包验收已完成](handoffs/v1.3.6-readiness.md)。保留 `7c67d75` 的三个内部 ZIP 与各自摘要。尚须完成隔离账户真实 UAC 取消，不能直接将带内部标识的候选 ZIP 改名发布。
 
 ## v1.3.4 r1 重新发行已完成
 
