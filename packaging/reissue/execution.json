@@ -1,19 +1,11 @@
 {
-  "mode": "build",
-  "productSHA": "self",
-  "artifactRunId": null,
+  "mode": "retest",
+  "productSHA": "7c67d7537cd5955215d728fe0a9ecdf9e5645d13",
+  "artifactRunId": "52979139837",
   "platforms": [
-    "win32-x64",
-    "darwin-arm64",
-    "darwin-x64"
+    "win32-x64"
   ],
-  "macSuites": [
-    "black-box",
-    "scheduler",
-    "ui",
-    "native-ui",
-    "migration",
-    "native-smoke"
-  ],
-  "sequence": 2
+  "macSuites": [],
+  "windowsSmokeOnly": true,
+  "sequence": 3
 }

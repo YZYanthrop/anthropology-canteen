@@ -100,6 +100,13 @@ test("Windows packaging is reproducible, private, and smoke-tested", async () =>
   assert.match(smoke, /Get-ScheduledTask/);
   assert.match(smoke, /reminder-worker\.mjs/);
   assert.match(smoke, /baselineComplete/);
+  const offline = smoke.slice(smoke.indexOf("$ImportedHashes ="), smoke.indexOf("$AutoClosePort ="));
+  assert.match(offline, /Expand-Archive -LiteralPath \$ZipPath -DestinationPath \$OfflineDirectory/);
+  assert.match(offline, /\$OfflineRoot = Join-Path \$OfflineDirectory \$Roots\[0\]/);
+  assert.match(offline, /\$ReminderDataRoot = Join-Path \$OfflineRoot "data"/);
+  assert.match(offline, /& \$OfflineNode \$OfflineWorker --force/);
+  assert.match(offline, /Compare-Object \$ImportedHashes \$AfterWorkerHashes/);
+  assert.doesNotMatch(offline, /\$ReminderDataRoot = Join-Path \$ExtractedRoot|& \$Node \$ReminderWorker/);
   assert.match(smoke, /\$RejectedImportExitCode = \$LASTEXITCODE/);
   assert.match(smoke, /\$RejectedImportExitCode -ne 1/);
   assert.match(smoke, /\$global:LASTEXITCODE = 0/);

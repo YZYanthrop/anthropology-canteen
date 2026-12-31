@@ -70,7 +70,8 @@ def main():
                 if config["mode"]=="build":
                     phase("package-performance",[runtime,"--expose-gc",acceptance/"tests/performance/repair.mjs"],600,probe_root)
             if target["platform"]=="win32":
-                phase("windows-acceptance",[sys.executable,"-B",windows,"--package",archive,*common],3000)
+                selection=["--smoke-only"] if config.get("windowsSmokeOnly") else []
+                phase("windows-acceptance",[sys.executable,"-B",windows,"--package",archive,*common,*selection],3000)
             else:
                 suites=[x for x in config["macSuites"] if x not in {"native-smoke","package-probe"}]
                 if suites:

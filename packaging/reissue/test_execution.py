@@ -34,6 +34,15 @@ class ExecutionTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError): x.validate({**good,**patch},T)
         win={**good,"platforms":["win32-x64"],"macSuites":[]}
         self.assertEqual(x.validate(win,T)["platforms"],["win32-x64"])
+    def test_windows_smoke_only_cannot_replace_a_build_or_another_platform(self):
+        retest = {**self.config(), "mode":"retest", "productSHA":S, "artifactRunId":"123",
+                  "platforms":["win32-x64"], "macSuites":[], "windowsSmokeOnly":True}
+        self.assertEqual(x.validate(retest,T)["scope"], "targeted-retest")
+        for bad in [{**self.config(), "windowsSmokeOnly":True}, {**retest, "windowsSmokeOnly":1},
+                    {**retest, "macSuites":["package-probe"]},
+                    {**retest, "platforms":["darwin-x64"], "macSuites":["native-smoke"]}]:
+            with self.assertRaises(ValueError): x.validate(bad,T)
+
     def test_run_provenance_rejects_other_source_branch_repository_or_workflow(self):
         run={"id":123,"head_sha":S,"head_branch":x.BRANCH,"event":"push","status":"completed",
              "path":".github/workflows/portable-release.yml","repository":{"full_name":x.REPO},

@@ -4,6 +4,8 @@
 
 [候选计划](plans/v1.3.6-candidate.md)只授权 codex/v1.3.6-candidate。沿用 portable-release.yml 的分支及 execution.json 变更入口，复用 reissue-v134.yml 的三平台验收流程。只读 contents/actions。build 模式要求当前提交、三平台和完整检查。retest 模式必须核对原始运行、分支、产品 SHA、传输摘要、ZIP 和 sidecar。只用 -Candidate 或 --candidate，包名带 -candidate，candidate.json 标记 unpublished-candidate。临时工作流产物保留 30 天。此流程不授予发布权限，正式版仍须遵循下方正常发布流程。
 
+仅在单独 Windows 原包复验时可设置 windowsSmokeOnly=true，需指定原始产品提交、已结束的构建运行及空的 macSuites。原包基础、ACL 前置、完整启动检查和独立清理缺一不可。复验的 selectedRequirementsPassed 不等于完整 40 项通过或正式发行授权。
+
 ## v1.3.4 r1 重新发行已完成
 
 2026-10-08：原Release399786176已重新公开；三平台同源 `9d17e4dd7480b571febbad52a2ef5db8a85930b1`，v1.3.4标签对象 `94b12bbfd071437f431bdbf8198867dfb84c691a`。

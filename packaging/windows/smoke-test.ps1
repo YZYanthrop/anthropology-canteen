@@ -586,8 +586,22 @@ try {
     throw "A failed packaged import changed existing data."
   }
 
-  $ReminderDataRoot = Join-Path $ExtractedRoot "data"
-  New-Item -ItemType Directory -Path $ReminderDataRoot -Force | Out-Null
+  # The populated import and its backups must not be mistaken for an empty
+  # library. A separate archive parent also prevents sibling discovery.
+  function Get-ImportHashes {
+    Get-ChildItem -LiteralPath $TargetData -File | Sort-Object Name | ForEach-Object {
+      $_.Name + " " + (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash
+    }
+  }
+  $ImportedHashes = @(Get-ImportHashes)
+  $OfflineDirectory = Join-Path $TemporaryRoot "offline"
+  Expand-Archive -LiteralPath $ZipPath -DestinationPath $OfflineDirectory
+  $OfflineRoot = Join-Path $OfflineDirectory $Roots[0]
+  $OfflineNode = Join-Path $OfflineRoot "runtime\node.exe"
+  $OfflineWorker = Join-Path $OfflineRoot "reminder-worker.mjs"
+  $ReminderDataRoot = Join-Path $OfflineRoot "data"
+  if (Test-Path -LiteralPath $ReminderDataRoot) { throw "Offline fixture must be blank." }
+  New-Item -ItemType Directory -Path $ReminderDataRoot | Out-Null
   [ordered]@{
     version = 7
     subscriptions = [ordered]@{ journal = @(); scholar = @(); keyword = @() }
@@ -621,7 +635,7 @@ try {
     ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (
       Join-Path $ReminderDataRoot "anthropology-canteen-reminder-secret.json"
     ) -Encoding UTF8
-  & $Node $ReminderWorker --force
+  & $OfflineNode $OfflineWorker --force
   $WorkerExitCode = $LASTEXITCODE
   $global:LASTEXITCODE = 0
   if ($WorkerExitCode -ne 0) {
@@ -633,6 +647,12 @@ try {
   if (-not $WorkerState.baselineComplete -or $WorkerState.lastResult -ne "no-updates") {
     throw "The packaged reminder worker did not complete its blank offline run."
   }
+
+  $AfterWorkerHashes = @(Get-ImportHashes)
+  if (Compare-Object $ImportedHashes $AfterWorkerHashes) {
+    throw "Offline worker changed the imported data or backups."
+  }
+  Write-Output "Blank offline worker passed. Imported data and backups unchanged."
 
   Remove-OwnedFolder (Join-Path $ExtractedRoot "data")
   $AutoClosePort = Get-Random -Minimum 51000 -Maximum 59999

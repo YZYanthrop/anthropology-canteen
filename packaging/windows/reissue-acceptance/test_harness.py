@@ -24,6 +24,17 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(Exception):
             harness.gate(good + good[:1])
 
+    def test_smoke_retest_cannot_pass_the_full_gate_or_skip_cleanup(self):
+        good = [{"id": cid, "status": "pass"} for cid in harness.SMOKE_RETEST]
+        self.assertTrue(harness.gate(good))
+        self.assertEqual(harness.gate(good, harness.SMOKE_RETEST), [])
+        for item in good:
+            missing = [row for row in good if row != item]
+            self.assertTrue(harness.gate(missing, harness.SMOKE_RETEST))
+            self.assertTrue(harness.gate(missing + [{**item, "status": "fail"}], harness.SMOKE_RETEST))
+        self.assertIn("package.native-smoke", harness.SMOKE_RETEST)
+        self.assertIn("windows-independent.final-cleanup", harness.SMOKE_RETEST)
+
     def test_cleanup_rejects_unowned_root_before_os_queries(self):
         with tempfile.TemporaryDirectory() as root:
             manifest = Path(root) / "owned.json"

@@ -25,7 +25,7 @@ def require(ok, message):
 
 def validate(value, test_sha):
     require(isinstance(value,dict), "Execution must be an object")
-    require(set(value) == {"mode","productSHA","artifactRunId","platforms","macSuites","sequence"}, "Unknown or missing execution fields")
+    require(set(value) - {"windowsSmokeOnly"} == {"mode","productSHA","artifactRunId","platforms","macSuites","sequence"}, "Unknown or missing execution fields")
     require(re.fullmatch(r"[0-9a-f]{40}", test_sha or ""), "Exact test SHA required")
     require(type(value["sequence"]) is int and value["sequence"] > 0, "Positive sequence required")
     mode=value["mode"]
@@ -37,6 +37,9 @@ def validate(value, test_sha):
     suites=value["macSuites"]
     require(isinstance(suites,list) and all(isinstance(x,str) for x in suites) and len(suites)==len(set(suites)) and set(suites)<=set(MAC_SUITES + ["package-probe"]), "Invalid or duplicate Mac suites")
     if any(x.startswith("darwin-") for x in platforms): require(suites, "Selected Mac runner requires explicit suites")
+    if "windowsSmokeOnly" in value:
+        require(value["windowsSmokeOnly"] is True and mode == "retest" and platforms == ["win32-x64"] and not suites,
+                "Windows smoke selection requires a Windows-only immutable artifact retest")
     if mode == "build":
         require(value["productSHA"] == "self" and sha == test_sha and value["artifactRunId"] is None, "Fresh build must freeze its own commit and cannot reuse an artifact")
         require(platforms == list(PLATFORMS) and suites == MAC_SUITES, "Fresh build requires all three native platforms and full acceptance")

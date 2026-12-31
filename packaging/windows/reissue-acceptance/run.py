@@ -26,6 +26,9 @@ REQUIRED = {f"A-native-{state}-{fault}" for state in STATES for fault in FAULTS}
     "B-process-interruption", "migration-interruption.final-cleanup", "C-windows-native-api-ui-disabled", "windows-native-ui.final-cleanup",
 } | {"C-ui-" + state for state in ["current", "disabled", "unloaded", "missing", "query-failed", "stale", "recovery-required"]}
 
+SMOKE_RETEST = {"package.black-box-upgrade", "windows-filesystem.acl-preconditions",
+                "package.native-smoke", "windows-independent.final-cleanup"}
+
 
 def command(args, log, timeout=180):
     """Own the spawned child tree on Windows; final receipts independently clean OS state."""
@@ -86,11 +89,11 @@ def cleanup(source, scratch, reports):
     return {"id": "windows-independent.final-cleanup", "status": status, "category": "harness-cleanup", "details": results}
 
 
-def gate(cases):
+def gate(cases, required=REQUIRED):
     ids = [c["id"] for c in cases]
     require(len(ids) == len(set(ids)), "Duplicate acceptance IDs")
     observed = {c["id"]: c["status"] for c in cases}
-    return [f"{cid}: {observed.get(cid, 'not reached')}" for cid in sorted(REQUIRED) if observed.get(cid) != "pass"] + [cid for cid, status in observed.items() if status == "fail" and cid not in REQUIRED]
+    return [f"{cid}: {observed.get(cid, 'not reached')}" for cid in sorted(required) if observed.get(cid) != "pass"] + [cid for cid, status in observed.items() if status == "fail" and cid not in required]
 
 
 def main():
@@ -99,6 +102,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--product-sha", required=True)
     parser.add_argument("--cleanup-only", action="store_true")
+    parser.add_argument("--smoke-only", action="store_true")
     args = parser.parse_args()
     require(sys.platform == "win32", "Native Windows required")
     require(os.environ.get("GITHUB_REF") == "refs/heads/codex/v1.3.6-candidate" and os.environ.get("GITHUB_REPOSITORY") == "YZYanthrop/anthropology-canteen", "Wrong execution branch/repository")
@@ -139,29 +143,38 @@ def main():
         prefix = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
         code = command([*prefix, TOOLS / "windows/smoke-test.ps1", "-PackageRoot", package, "-ZipPath", archive, "-ReceiptPath", reports / "smoke-owned.json", "-CleanupReport", reports / "smoke-cleanup.json"], reports / "native-smoke.log", 600)
         add("package.native-smoke", "package-native-smoke", code, "Fresh ZIP launcher/persistence/import/DPAPI/offline worker/privacy; exact cleanup checked by harness")
-        sid = subprocess.check_output([shell, "-NoProfile", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], text=True).strip()
-        native_root = source / "outputs/slice-a/native" / ("reissue-" + str(uuid.uuid4()))
-        native_root.parent.mkdir(parents=True, exist_ok=True)
-        save(reports / "rollback-owned-root.json", {"root": str(native_root)})
-        code = command([*prefix, source / "tests/windows-reminder-rollback.native.ps1", "-ProductRoot", source, "-TestRoot", native_root, "-NodePath", node, "-OriginalUserSid", sid], reports / "helper-rollback.log", 900)
-        details = json.loads((native_root / "result.json").read_text(encoding="utf-8-sig")) if (native_root / "result.json").exists() else {}
-        save(reports / "helper-rollback.json", details)
-        if not details.get("passed") or not details.get("temporaryTasksRemoved") or len(details.get("checks", [])) != 31:
-            code = 1
-        add("windows-helper.rollback-and-status", "source-injection-native-observer", code, details)
-        code = command([*prefix, source / "tests/windows-reminder-status.native.ps1"], reports / "inspection-synthetic.log", 60)
-        add("windows-inspection.synthetic-contract", "synthetic-inspection-not-native", code, "Nine explicitly synthetic flags/query cases; native state observations are recorded separately")
-        save(reports / "source-dist-provenance.json", provide_source_dist(source, package))
-        code = command([node, "--test", "--test-reporter=tap", source / "tests/migration-recovery.test.mjs", source / "tests/migration-discovery.test.mjs", source / "tests/reminder-migration.test.mjs"], reports / "migration-source-native.log", 600)
-        tap = (reports / "migration-source-native.log").read_text(encoding="utf-8", errors="replace")
-        if not re.search(r"# fail 0\b", tap) or not re.search(r"# skipped 0\b", tap):
-            code = 1
-        add("windows-migration.source-and-native-files", "source-injection-and-named-native-filesystem", code, {"log": "migration-source-native.log", "nativeCases": ["Windows native file sharing (restored/incomplete)", "Windows native parent listing denial", "Windows denied source companion", "Windows DPAPI migration"], "otherCases": "explicit source injections; not mislabeled as native faults"})
-        value = child("migration-interruption", [node, TOOLS / "macos/acceptance-v134/migration.mjs", "--source", source, "--scratch", scratch / "migration-interruption", "--report", reports / "migration-interruption.json", "--product-sha", args.product_sha, "--case", "B-process-interruption"])
-        add("migration-interruption.final-cleanup", "harness-cleanup", 0 if value.get("cleanup", {}).get("status") == "pass" else 1, value.get("cleanup", {}))
-        child("scheduler", [node, HERE / "scheduler.mjs", "--source", source, "--scratch", scratch / "scheduler", "--report", reports / "scheduler.json", "--product-sha", args.product_sha], 1500)
-        child("ui", [node, TOOLS / "macos/basic-acceptance/ui.mjs", "--package", package, "--scratch", scratch / "ui", "--report", reports / "ui.json", "--product-sha", args.product_sha, "--package-mode", "candidate-136", "--platform", "win32"], 360)
-        child("native-ui", [node, HERE / "native-ui.mjs", "--package", package, "--scratch", scratch / "native-ui", "--report", reports / "native-ui.json", "--product-sha", args.product_sha], 360)
+        if args.smoke_only:
+            require(args.product_sha != report["testSHA"], "Retest must use a separate test commit")
+            require((reports / "smoke-owned.json").is_file(), "Missing smoke ownership receipt")
+            receipt = json.loads((reports / "smoke-cleanup.json").read_text(encoding="utf-8-sig"))
+            require(receipt["status"] == "pass", "Windows smoke cleanup failed")
+            log = (reports / "native-smoke.log").read_text(encoding="utf-8", errors="replace")
+            require("Blank offline worker passed. Imported data and backups unchanged." in log and
+                    "Windows x64 portable smoke test and independent cleanup passed." in log, "Missing smoke completion")
+        else:
+            sid = subprocess.check_output([shell, "-NoProfile", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], text=True).strip()
+            native_root = source / "outputs/slice-a/native" / ("reissue-" + str(uuid.uuid4()))
+            native_root.parent.mkdir(parents=True, exist_ok=True)
+            save(reports / "rollback-owned-root.json", {"root": str(native_root)})
+            code = command([*prefix, source / "tests/windows-reminder-rollback.native.ps1", "-ProductRoot", source, "-TestRoot", native_root, "-NodePath", node, "-OriginalUserSid", sid], reports / "helper-rollback.log", 900)
+            details = json.loads((native_root / "result.json").read_text(encoding="utf-8-sig")) if (native_root / "result.json").exists() else {}
+            save(reports / "helper-rollback.json", details)
+            if not details.get("passed") or not details.get("temporaryTasksRemoved") or len(details.get("checks", [])) != 31:
+                code = 1
+            add("windows-helper.rollback-and-status", "source-injection-native-observer", code, details)
+            code = command([*prefix, source / "tests/windows-reminder-status.native.ps1"], reports / "inspection-synthetic.log", 60)
+            add("windows-inspection.synthetic-contract", "synthetic-inspection-not-native", code, "Nine explicitly synthetic flags/query cases; native state observations are recorded separately")
+            save(reports / "source-dist-provenance.json", provide_source_dist(source, package))
+            code = command([node, "--test", "--test-reporter=tap", source / "tests/migration-recovery.test.mjs", source / "tests/migration-discovery.test.mjs", source / "tests/reminder-migration.test.mjs"], reports / "migration-source-native.log", 600)
+            tap = (reports / "migration-source-native.log").read_text(encoding="utf-8", errors="replace")
+            if not re.search(r"# fail 0\b", tap) or not re.search(r"# skipped 0\b", tap):
+                code = 1
+            add("windows-migration.source-and-native-files", "source-injection-and-named-native-filesystem", code, {"log": "migration-source-native.log", "nativeCases": ["Windows native file sharing (restored/incomplete)", "Windows native parent listing denial", "Windows denied source companion", "Windows DPAPI migration"], "otherCases": "explicit source injections; not mislabeled as native faults"})
+            value = child("migration-interruption", [node, TOOLS / "macos/acceptance-v134/migration.mjs", "--source", source, "--scratch", scratch / "migration-interruption", "--report", reports / "migration-interruption.json", "--product-sha", args.product_sha, "--case", "B-process-interruption"])
+            add("migration-interruption.final-cleanup", "harness-cleanup", 0 if value.get("cleanup", {}).get("status") == "pass" else 1, value.get("cleanup", {}))
+            child("scheduler", [node, HERE / "scheduler.mjs", "--source", source, "--scratch", scratch / "scheduler", "--report", reports / "scheduler.json", "--product-sha", args.product_sha], 1500)
+            child("ui", [node, TOOLS / "macos/basic-acceptance/ui.mjs", "--package", package, "--scratch", scratch / "ui", "--report", reports / "ui.json", "--product-sha", args.product_sha, "--package-mode", "candidate-136", "--platform", "win32"], 360)
+            child("native-ui", [node, HERE / "native-ui.mjs", "--package", package, "--scratch", scratch / "native-ui", "--report", reports / "native-ui.json", "--product-sha", args.product_sha], 360)
         require(hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == digest, "ZIP bytes changed during acceptance")
     except Exception as error:
         add("harness", "harness", 1, str(error))
@@ -169,10 +182,14 @@ def main():
     report["requiredIDs"] = sorted(REQUIRED)
     report["unmetRequirements"] = gate(report["cases"])
     report["automatedRequirementsPassed"] = not report["unmetRequirements"]
+    selected = SMOKE_RETEST if args.smoke_only else REQUIRED
+    report["selectedIDs"] = sorted(selected)
+    report["unmetSelection"] = gate(report["cases"], selected)
+    report["selectedRequirementsPassed"] = not report["unmetSelection"]
     report["releaseGatePassed"] = False  # Separate current-S real UAC cancellation remains a release gate.
     save(reports / "summary.json", report)
-    print(json.dumps({"automatedRequirementsPassed": report["automatedRequirementsPassed"], "unmetRequirements": report["unmetRequirements"]}))
-    return int(not report["automatedRequirementsPassed"])
+    print(json.dumps({key:report[key] for key in ("automatedRequirementsPassed","selectedRequirementsPassed","unmetSelection")}))
+    return int(not report["selectedRequirementsPassed"])
 
 if __name__ == "__main__":
     sys.exit(main())
