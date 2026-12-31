@@ -1,6 +1,6 @@
 Anthropology Canteen @PRODUCT_VERSION@ — unsigned macOS portable edition
 
-macOS 候选版仅按本轮报告进行有限范围验收，尚未宣称完整原生认证或整个版本 Verified。升级前请保留旧版文件夹和资料备份。
+此 macOS 便携包未签名或公证。验收范围和已知限制请参阅对应版本的说明。升级前请保留旧版文件夹和资料备份。
 
 System requirement: macOS 13.5 or newer. The bundled Node.js 24.14.0 runtime
 does not support older macOS releases.

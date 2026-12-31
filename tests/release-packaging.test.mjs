@@ -180,3 +180,13 @@ test("normal tags prepare all platform and source artifacts without publishing",
     /contents: write|git push|gh release|create-release|softprops\/action-gh-release|release-action/,
   );
 });
+
+test("portable readmes share the product version without labeling tag builds as candidates", async () => {
+  for (const name of ["macos/README-macOS.txt", "windows/README-Windows.txt"]) {
+    const readme = await readFile(new URL("../packaging/" + name, import.meta.url), "utf8");
+    assert.match(readme, /@PRODUCT_VERSION@/);
+    assert.doesNotMatch(readme, /候选版|候选包|INTERNAL VALIDATION ONLY|unpublished-candidate/i);
+  }
+  const notice = await readFile(new URL("../packaging/shared/CANDIDATE-NOTICE.txt", import.meta.url), "utf8");
+  assert.match(notice, /INTERNAL VALIDATION ONLY/);
+});
