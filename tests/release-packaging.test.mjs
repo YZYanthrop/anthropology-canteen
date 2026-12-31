@@ -6,7 +6,7 @@ test("product version and provider User-Agents stay aligned", async () => {
   const metadata = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   );
-  assert.equal(metadata.version, "1.3.4");
+  assert.equal(metadata.version, "1.3.6");
 
   for (const file of [
     "../app/lib/scholar-search.ts",
@@ -120,6 +120,11 @@ test("Windows packaging is reproducible, private, and smoke-tested", async () =>
   assert.match(smoke, /Repeated registration added another Windows reminder task/);
   assert.match(unregisterReminder, /-ErrorAction Stop/);
   assert.doesNotMatch(unregisterReminder, /SilentlyContinue/);
+  const removal = smoke.slice(smoke.indexOf("$UnregisterJson ="), smoke.indexOf("$UnregisterExitCode ="));
+  for (const arg of ["TaskName", "NodePath", "WorkerPath", "RootPath", "Time", "TransactionPath"]) {
+    assert.ok(removal.includes("-" + arg + " "), "packaged removal must pass " + arg);
+  }
+  assert.match(smoke, /\$Snapshot\.userSid -ne/);
 
   assert.match(importLauncher, /runtime\\node\.exe/);
   assert.match(importLauncher, /tools\\import-data\.mjs/);

@@ -168,7 +168,7 @@ type OpenLibraryDocument = {
   publisher?: string[];
 };
 
-const USER_AGENT = "AnthropologyCanteen/1.3.4";
+const USER_AGENT = "AnthropologyCanteen/1.3.6";
 const RESPONSE_CACHE_TTL = 15 * 60 * 1000;
 type ScholarResponse = { expiresAt: number; size: number; value?: unknown; pending?: Promise<unknown> };
 const responseCache = new Map<string, ScholarResponse>();

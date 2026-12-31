@@ -1,6 +1,6 @@
 # Current project snapshot
 
-Last updated: 2026-12-28
+Last updated: 2026-12-31
 
 ## Stable product
 
@@ -21,7 +21,7 @@ Last updated: 2026-12-28
 
 ## Current work
 
-[审计](audits/r1-2026-12-19/README.md)已归档。[23 项修复](plans/r1-repair.md)已完成本地开发与复验，受测代码 192069f。见[验收报告](handoffs/r1-repair-acceptance.md)、[逐项矩阵](work/REPAIR.md)和[执行交接](handoffs/r1-repair.md)。修复分支留待审阅，三平台原生验收和发布另行授权。
+在 codex/v1.3.6-candidate 进行[三平台候选验收](plans/v1.3.6-candidate.md)。基线 d72bd13，含[23 项本地修复](handoffs/r1-repair-acceptance.md)。仅批准非发布验收。详见[当前工作](work/ACTIVE.md)。
 
 ## Previous release
 

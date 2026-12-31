@@ -44,7 +44,7 @@ def checkout(source, sha):
         raise ValueError("Source checkout differs from frozen product SHA")
     subprocess.run(["git","-C",str(source),"diff","--exit-code","HEAD","--","."],check=True,capture_output=True)
     metadata=json.loads((source/"package.json").read_text())
-    if metadata["version"]!="1.3.4" or metadata["packageManager"]!="pnpm@11.9.0": raise ValueError("Product or pinned package manager changed")
+    if metadata["version"]!="1.3.6" or metadata["packageManager"]!="pnpm@11.9.0": raise ValueError("Product or pinned package manager changed")
 
 
 def tools(source):

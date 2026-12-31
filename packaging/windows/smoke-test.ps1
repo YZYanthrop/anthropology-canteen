@@ -278,15 +278,24 @@ try {
     }
     $global:LASTEXITCODE = 0
     if ((Get-ScheduledTaskInfo -TaskName $WindowsSmokeTaskName).LastRunTime.Year -gt 2000) { throw "Reminder unexpectedly executed during registration/update" }
-    & $WindowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (
+    $SnapshotPath = Join-Path $MovedPackageRoot ('data\.scheduler-task-' + [guid]::NewGuid().ToString('N') + '.json')
+    $UnregisterJson = & $WindowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (
       Join-Path $MovedPackageRoot "tools\unregister-windows-reminder.ps1"
-    ) `
-      -TaskName $WindowsSmokeTaskName
+    ) -TaskName $WindowsSmokeTaskName -NodePath $MovedNode -WorkerPath $MovedWorker `
+      -RootPath $MovedPackageRoot -Time $FixtureTime -TransactionPath $SnapshotPath
     $UnregisterExitCode = $LASTEXITCODE
     $global:LASTEXITCODE = 0
-    if ($UnregisterExitCode -ne 0 -or (Get-ScheduledTask -TaskName $WindowsSmokeTaskName -ErrorAction SilentlyContinue)) {
+    if ($UnregisterExitCode -ne 0 -or ($UnregisterJson | ConvertFrom-Json).status -ne 'missing' -or
+        @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $WindowsSmokeTaskName }).Count -ne 0) {
       throw "The packaged Windows reminder task did not unregister cleanly."
     }
+    $Snapshot = Get-Content -LiteralPath $SnapshotPath -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($Snapshot.taskName -ne $WindowsSmokeTaskName -or $Snapshot.root -ne $MovedPackageRoot -or
+        $Snapshot.userSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+        -not $Snapshot.existed -or -not $Snapshot.xml) {
+      throw "The packaged Windows removal snapshot must identify the owned task."
+    }
+    Remove-Item -LiteralPath $SnapshotPath -ErrorAction Stop
     $WindowsSmokeTaskName = ""
   }
 

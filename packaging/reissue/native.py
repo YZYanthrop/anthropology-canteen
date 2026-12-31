@@ -1,4 +1,4 @@
-"""Coordinate native r1 acceptance with immutable package and separate test source."""
+"""Coordinate native candidate acceptance with immutable package and separate test source."""
 import argparse
 import hashlib
 import importlib.util
@@ -33,17 +33,23 @@ def main():
     basic=acceptance/"packaging/macos/basic-acceptance/run.py"
     windows=acceptance/"packaging/windows/reissue-acceptance/run.py"
     common=["--source",source,"--product-sha",sha,"--scratch",scratch,"--reports",reports/"acceptance"]
-    result={"productSHA":sha,"testSHA":os.environ.get("GITHUB_SHA"),"workflowSHA":os.environ.get("GITHUB_SHA"),"runID":os.environ.get("GITHUB_RUN_ID"),"runAttempt":os.environ.get("GITHUB_RUN_ATTEMPT"),"sourceBranch":"codex/v1.3.4-reissue","platform":target["platform"],"arch":target["arch"],"mode":config["mode"],"scope":config["scope"],"selection":config,"phases":[],"fullyVerified":False,"releaseAuthorizedByThisScript":False}
-    def phase(name,command,timeout):
-        code=run(command,reports/(name+".log"),cwd=source,timeout=timeout)
+    result={"productSHA":sha,"testSHA":os.environ.get("GITHUB_SHA"),"workflowSHA":os.environ.get("GITHUB_SHA"),"runID":os.environ.get("GITHUB_RUN_ID"),"runAttempt":os.environ.get("GITHUB_RUN_ATTEMPT"),"sourceBranch":"codex/v1.3.6-candidate","platform":target["platform"],"arch":target["arch"],"mode":config["mode"],"scope":config["scope"],"selection":config,"phases":[],"fullyVerified":False,"releaseAuthorizedByThisScript":False}
+    probe_dir=Path(str(scratch)+"-probe")
+    probe_root=probe_dir/target["root"]
+    runtime=probe_root/("runtime/node.exe" if sys.platform=="win32" else "runtime/bin/node")
+    probe=acceptance/"packaging/reissue/check-package.mjs"
+    def phase(name,command,timeout,cwd=source):
+        code=run(command,reports/(name+".log"),cwd=cwd,timeout=timeout)
         result["phases"].append({"name":name,"exitCode":code,"status":"pass" if code==0 else "fail"})
         return code
     try:
         if args.cleanup:
+            if (probe_dir/"owner.json").exists():
+                phase("probe-cleanup",[runtime,probe,"cleanup",probe_root,sha],240)
             if target["platform"]=="win32":
                 phase("final-cleanup",[sys.executable,"-B",windows,"--cleanup-only","--package",archive,*common],300)
             else:
-                phase("final-cleanup",[sys.executable,"-B",basic,"--reissue","--cleanup","--arch",target["arch"],*common],300)
+                phase("final-cleanup",[sys.executable,"-B",basic,"--full-candidate","--cleanup","--arch",target["arch"],*common],300)
                 phase("native-smoke-final-cleanup",[sys.executable,"-B",acceptance/"packaging/macos/smoke-cleanup.py","--manifest",reports/"native-smoke/smoke-owned.json","--report",reports/"native-smoke/smoke-cleanup-final.json"],180)
         else:
             checkout(source,sha)
@@ -51,12 +57,24 @@ def main():
             require(sorted(p.name for p in packages.glob("*.zip*"))==sorted([archive.name,archive.name+".sha256"]),"Expected exactly original ZIP and sidecar")
             before=digest(archive)
             result["package"]={"name":archive.name,"sha256":before,"size":archive.stat().st_size,"sidecarSHA256":digest(Path(str(archive)+".sha256"))}
+            sidecar=Path(str(archive)+".sha256").read_text(encoding="utf-8-sig").split()
+            require(len(sidecar)==2 and sidecar[0].lower()==before and sidecar[1].lstrip("*")==archive.name,"Candidate SHA256 or filename differs")
+            if config["mode"]=="build" or "package-probe" in config["macSuites"]:
+                require(not probe_dir.exists(),"Expected fresh candidate probe workspace")
+                spec=importlib.util.spec_from_file_location("probe_zip",acceptance/"packaging/macos/acceptance-v134/run.py")
+                helper=importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
+                require(helper.extract_zip(archive,probe_dir)==probe_root and not (probe_root/"data").exists(),"Invalid probe package")
+                for module in ["portable-server.mjs","reminder-worker.mjs","reminder-utils.mjs","reminder-scheduler.mjs","reminder-mail.mjs"]:
+                    require((probe_root/module).read_bytes()==(source/module).read_bytes(),"Probe source mismatch: "+module)
+                phase("package-probe",[runtime,probe,"probe",probe_root,sha],540)
+                if config["mode"]=="build":
+                    phase("package-performance",[runtime,"--expose-gc",acceptance/"tests/performance/repair.mjs"],600,probe_root)
             if target["platform"]=="win32":
                 phase("windows-acceptance",[sys.executable,"-B",windows,"--package",archive,*common],3000)
             else:
-                suites=[x for x in config["macSuites"] if x!="native-smoke"]
+                suites=[x for x in config["macSuites"] if x not in {"native-smoke","package-probe"}]
                 if suites:
-                    phase("macos-acceptance",[sys.executable,"-B",basic,"--reissue","--arch",target["arch"],"--candidate",archive,*common,"--suites",*suites],2400)
+                    phase("macos-acceptance",[sys.executable,"-B",basic,"--full-candidate","--arch",target["arch"],"--candidate",archive,*common,"--suites",*suites],2400)
                 if "native-smoke" in config["macSuites"]:
                     require(phase("smoke-tool-regressions",[sys.executable,"-B",acceptance/"packaging/macos/test_smoke_completion.py"],120)==0,"Smoke completion regressions failed")
                     spec=importlib.util.spec_from_file_location("zip_helper",acceptance/"packaging/macos/acceptance-v134/run.py")

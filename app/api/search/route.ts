@@ -243,7 +243,7 @@ async function fetchIndex(url: URL) {
   const response = await fetch(url, {
     headers: {
       accept: "application/json",
-      "user-agent": "AnthropologyCanteen/1.3.4",
+      "user-agent": "AnthropologyCanteen/1.3.6",
     },
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),

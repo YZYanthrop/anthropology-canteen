@@ -171,7 +171,7 @@ async function main() {
     const packageRoot = await realpath(arg("--package"));
     assert.equal(await exists(path.join(packageRoot, "data")), false);
     const meta = JSON.parse(await readFile(path.join(packageRoot, reissue ? "release.json" : "candidate.json"), "utf8"));
-    assert.equal(meta.version, "1.3.4"); assert.equal(meta.sourceCommit, sourceSHA); assert.equal(meta.arch, process.arch); assert.equal(meta.status, reissue ? "prepared-for-release" : "unpublished-candidate");
+    assert.equal(meta.version, flags.includes("--full-candidate") ? "1.3.6" : "1.3.4"); assert.equal(meta.sourceCommit, sourceSHA); assert.equal(meta.arch, process.arch); assert.equal(meta.status, reissue ? "prepared-for-release" : "unpublished-candidate");
     if (reissue) assert.equal(meta.releaseRevision, "r1");
     await mkdir(scratch, { recursive: true });
     const workRoot = await mkdtemp(path.join(scratch, "native-ui-"));

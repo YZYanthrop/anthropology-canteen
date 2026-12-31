@@ -39,7 +39,8 @@ const args = argsFrom(process.argv.slice(2));
 const nativePlatform = args.platform || "darwin";
 assert.ok(["darwin", "win32"].includes(nativePlatform));
 const reissue = args["package-mode"] === "r1";
-assert.ok(!args["package-mode"] || reissue, "Unknown package mode");
+const candidate = args["package-mode"] === "candidate-136";
+assert.ok(!args["package-mode"] || reissue || candidate, "Unknown package mode");
 const PRODUCT_SHA = args["product-sha"];
 assert.match(PRODUCT_SHA, /^[0-9a-f]{40}$/);
 const selectedScenarios = args.case ? scenarios.filter(({ id }) => id === args.case) : scenarios;
@@ -316,7 +317,7 @@ try {
     assert.equal(await exists(path.join(packageRoot, "data")), false, "UI input must be a fresh candidate ZIP extraction without data");
     const release = JSON.parse(await readFile(path.join(packageRoot, reissue ? "release.json" : "candidate.json"), "utf8"));
     assert.equal(release.sourceCommit, PRODUCT_SHA);
-    assert.equal(release.version, "1.3.4");
+    assert.equal(release.version, candidate ? "1.3.6" : "1.3.4");
     assert.equal(release.status, reissue ? "prepared-for-release" : "unpublished-candidate");
     if (reissue) assert.equal(release.releaseRevision, "r1");
     assert.equal(release.fullyVerified, false);

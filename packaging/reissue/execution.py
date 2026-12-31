@@ -1,4 +1,4 @@
-"""Strict, branch-scoped r1 execution and original artifact provenance."""
+"""Strict, branch-scoped candidate execution and original artifact provenance."""
 import argparse
 import hashlib
 import json
@@ -10,11 +10,11 @@ from urllib.parse import urlsplit
 import zipfile
 
 REPO = "YZYanthrop/anthropology-canteen"
-BRANCH = "codex/v1.3.4-reissue"
+BRANCH = "codex/v1.3.6-candidate"
 PLATFORMS = {
-    "win32-x64": {"id":"win32-x64", "runner":"windows-latest", "platform":"win32", "arch":"x64", "root":"Anthropology-Canteen-Windows-x64-v1.3.4-r1"},
-    "darwin-arm64": {"id":"darwin-arm64", "runner":"macos-15", "platform":"darwin", "arch":"arm64", "root":"Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4-r1"},
-    "darwin-x64": {"id":"darwin-x64", "runner":"macos-15-intel", "platform":"darwin", "arch":"x64", "root":"Anthropology-Canteen-macOS-Intel-x64-v1.3.4-r1"},
+    "win32-x64": {"id":"win32-x64", "runner":"windows-latest", "platform":"win32", "arch":"x64", "root":"Anthropology-Canteen-Windows-x64-v1.3.6-candidate"},
+    "darwin-arm64": {"id":"darwin-arm64", "runner":"macos-15", "platform":"darwin", "arch":"arm64", "root":"Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.6-candidate"},
+    "darwin-x64": {"id":"darwin-x64", "runner":"macos-15-intel", "platform":"darwin", "arch":"x64", "root":"Anthropology-Canteen-macOS-Intel-x64-v1.3.6-candidate"},
 }
 MAC_SUITES = ["black-box", "scheduler", "ui", "native-ui", "migration", "native-smoke"]
 
@@ -35,7 +35,7 @@ def validate(value, test_sha):
     platforms=value["platforms"]
     require(isinstance(platforms,list) and all(isinstance(x,str) for x in platforms) and platforms and len(platforms)==len(set(platforms)) and set(platforms)<=set(PLATFORMS), "Invalid or duplicate native platforms")
     suites=value["macSuites"]
-    require(isinstance(suites,list) and all(isinstance(x,str) for x in suites) and len(suites)==len(set(suites)) and set(suites)<=set(MAC_SUITES), "Invalid or duplicate Mac suites")
+    require(isinstance(suites,list) and all(isinstance(x,str) for x in suites) and len(suites)==len(set(suites)) and set(suites)<=set(MAC_SUITES + ["package-probe"]), "Invalid or duplicate Mac suites")
     if any(x.startswith("darwin-") for x in platforms): require(suites, "Selected Mac runner requires explicit suites")
     if mode == "build":
         require(value["productSHA"] == "self" and sha == test_sha and value["artifactRunId"] is None, "Fresh build must freeze its own commit and cannot reuse an artifact")
@@ -47,7 +47,7 @@ def validate(value, test_sha):
 
 def artifact_name(platform, sha):
     require(platform in PLATFORMS, "Unsupported artifact platform")
-    return f"v1.3.4-r1-package-{platform}-{sha}"
+    return f"v1.3.6-candidate-package-{platform}-{sha}"
 
 
 def validate_run(run, sha, run_id):
@@ -130,7 +130,7 @@ def main():
     parser.add_argument("--destination",type=Path)
     parser.add_argument("--reports",type=Path)
     args=parser.parse_args()
-    require(os.environ.get("GITHUB_REF")=="refs/heads/"+BRANCH and os.environ.get("GITHUB_REPOSITORY")==REPO and os.environ.get("GITHUB_EVENT_NAME")=="push", "Only approved repository branch push may execute r1")
+    require(os.environ.get("GITHUB_REF")=="refs/heads/"+BRANCH and os.environ.get("GITHUB_REPOSITORY")==REPO and os.environ.get("GITHUB_EVENT_NAME")=="push", "Only approved repository branch push may execute candidate tests")
     config=validate(json.loads(args.config.read_text()),os.environ.get("GITHUB_SHA"))
     if args.download:
         require(all([args.source,args.destination,args.reports]),"Missing download paths")

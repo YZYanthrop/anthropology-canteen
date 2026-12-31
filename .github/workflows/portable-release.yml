@@ -2,7 +2,7 @@ name: Portable release artifacts
 
 on:
   push:
-    branches: [codex/v1.3.4-reissue]
+    branches: [codex/v1.3.6-candidate]
     paths: [packaging/reissue/execution.json]
     tags:
       - "v*.*.*"
@@ -40,14 +40,14 @@ concurrency:
 
 jobs:
   reissue:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/v1.3.4-reissue'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/v1.3.6-candidate'
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/reissue-v134.yml
 
   validate-tag:
-    if: github.ref != 'refs/heads/codex/v1.3.4-reissue'
+    if: github.ref != 'refs/heads/codex/v1.3.6-candidate'
     name: Validate immutable release source
     runs-on: ubuntu-latest
     env:

@@ -1,4 +1,4 @@
-name: v1.3.4 r1 three-platform build and acceptance
+name: v1.3.6 candidate three-platform build and acceptance
 
 on:
   workflow_call:
@@ -53,10 +53,10 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Fresh lint, build, Node, UI, and acceptance-tool regressions
         run: python -B product/packaging/reissue/verify.py --source product --product-sha '${{ needs.prepare.outputs.product_sha }}' --reports '${{ runner.temp }}/r1-shared-reports'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: v1.3.4-r1-shared-${{ github.sha }}-${{ github.run_attempt }}
+          name: v1.3.6-candidate-shared-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/r1-shared-reports/
           retention-days: 30
           if-no-files-found: error
@@ -69,8 +69,6 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -112,24 +110,26 @@ jobs:
         if: needs.prepare.outputs.mode == 'build'
         working-directory: product
         run: pnpm build
-      - name: Create Windows r1 ZIP from frozen source
+      - name: Create Windows candidate ZIP from frozen source
         if: needs.prepare.outputs.mode == 'build' && matrix.platform == 'win32'
         shell: pwsh
-        run: ./product/packaging/windows/build-portable.ps1 -Reissue -OutputDirectory $env:R1_PACKAGES
-      - name: Create macOS r1 ZIP from frozen source
+        run: ./product/packaging/windows/build-portable.ps1 -Candidate -OutputDirectory $env:R1_PACKAGES
+      - name: Create macOS candidate ZIP from frozen source
         if: needs.prepare.outputs.mode == 'build' && matrix.platform == 'darwin'
         shell: bash
-        run: bash product/packaging/macos/build-portable.sh '${{ matrix.arch }}' "$R1_PACKAGES" --reissue
-      - name: Preserve exact original final package before acceptance
+        run: bash product/packaging/macos/build-portable.sh '${{ matrix.arch }}' "$R1_PACKAGES" --candidate
+      - name: Preserve exact original candidate package before acceptance
         if: needs.prepare.outputs.mode == 'build'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: v1.3.4-r1-package-${{ matrix.id }}-${{ needs.prepare.outputs.product_sha }}
+          name: v1.3.6-candidate-package-${{ matrix.id }}-${{ needs.prepare.outputs.product_sha }}
           path: ${{ runner.temp }}/r1-packages/*.zip*
           retention-days: 30
           if-no-files-found: error
           compression-level: 0
       - name: Download original package for a targeted harness retest
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: needs.prepare.outputs.mode == 'retest'
         shell: bash
         run: python -B acceptance/packaging/reissue/execution.py --config acceptance/packaging/reissue/execution.json --download '${{ matrix.id }}' --source product --destination "$R1_PACKAGES" --reports "$R1_REPORTS/artifact"
@@ -141,6 +141,8 @@ jobs:
         run: node acceptance/packaging/windows/reissue-acceptance/acl-probe.mjs --source product --report "$R1_REPORTS/acl-bash-diagnostic.json" --label git-bash-setup-node --require-denial no
       - name: Execute native package and source-fault acceptance
         id: acceptance
+        env:
+          CANDIDATE_RUNNER: ${{ runner.environment }}
         continue-on-error: true
         shell: python
         run: |
@@ -148,6 +150,8 @@ jobs:
           subprocess.run([sys.executable, "-B", "acceptance/packaging/reissue/native.py", "--source", "product", "--packages", os.environ["R1_PACKAGES"], "--scratch", os.environ["R1_SCRATCH"], "--reports", os.environ["R1_REPORTS"], "--platform", "${{ matrix.id }}"], check=True)
       - name: Independently clean and verify manifest-owned OS resources
         id: cleanup
+        env:
+          CANDIDATE_RUNNER: ${{ runner.environment }}
         if: always()
         continue-on-error: true
         shell: python
@@ -155,10 +159,10 @@ jobs:
           import os, subprocess, sys
           subprocess.run([sys.executable, "-B", "acceptance/packaging/reissue/native.py", "--cleanup", "--source", "product", "--packages", os.environ["R1_PACKAGES"], "--scratch", os.environ["R1_SCRATCH"], "--reports", os.environ["R1_REPORTS"], "--platform", "${{ matrix.id }}"], check=True)
       - name: Retain acceptance, source/test identity, logs and cleanup evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: v1.3.4-r1-report-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: v1.3.6-candidate-report-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/r1-reports/
           retention-days: 30
           if-no-files-found: error

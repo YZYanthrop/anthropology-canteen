@@ -22,8 +22,8 @@ async function native(mode,extra=[]) { return JSON.parse((await execute("powersh
 try {
   assert.equal(await exists(scratch),false,"fresh owned scratch required");await mkdir(scratch,{recursive:true});
   await cp(packageRoot,root,{recursive:true,errorOnExist:true,force:false});assert.equal(await exists(join(root,"data")),false);
-  const before=await hashes(root), meta=JSON.parse(await readFile(join(root,"release.json"),"utf8"));
-  assert.equal(meta.sourceCommit,args["product-sha"]);assert.equal(meta.releaseRevision,"r1");assert.equal(meta.platform,"win32");
+  const before=await hashes(root), meta=JSON.parse(await readFile(join(root,"candidate.json"),"utf8"));
+  assert.equal(meta.sourceCommit,args["product-sha"]);assert.equal(meta.version,"1.3.6");assert.equal(meta.status,"unpublished-candidate");assert.equal(meta.platform,"win32");
   const node=join(root,"runtime/node.exe");await writeFile(worker,offlineWorkerSource(executions));
   const later=new Date(Date.now()+12*3600000);
   const config={enabled:true,installationId,credentialRef:installationId,provider:"custom",sender:"sender@example.invalid",recipient:"reader@example.invalid",host:"smtp.example.invalid",username:"sender@example.invalid",port:465,security:"tls",schedule:{cadence:"daily",time:`${String(later.getHours()).padStart(2,"0")}:${String(later.getMinutes()).padStart(2,"0")}`},schedulerPath:root};

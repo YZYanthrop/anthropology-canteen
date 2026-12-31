@@ -31,7 +31,7 @@ async function fixture(root) {
   for (const name of ["tools", "runtime", "data"]) await mkdir(join(root, name), { recursive: true });
   try { await link(process.execPath, join(root, "runtime/node.exe")); } catch (error) { if (error.code !== "EXDEV") throw error; await copyFile(process.execPath, join(root, "runtime/node.exe")); }
   await writeFile(join(root, "reminder-worker.mjs"), offlineWorkerSource(executionLog));
-  for (const name of ["register-windows-reminder.ps1", "inspect-windows-reminder.ps1", "windows-reminder-task-common.ps1", "elevate-windows-reminder.ps1"]) await copyFile(join(source, "tools", name), join(root, "tools", name));
+  for (const name of ["register-windows-reminder.ps1", "inspect-windows-reminder.ps1", "windows-reminder-task-common.ps1", "elevate-windows-reminder.ps1", "unregister-windows-reminder.ps1"]) await copyFile(join(source, "tools", name), join(root, "tools", name));
 }
 async function note(id, category, body) { try { const details = await body(); report.cases.push({ id, category, status: "pass", details }); } catch (e) { report.cases.push({ id, category, status: "fail", details: { error: e.stack || e.message } }); } }
 await mkdir(scratch, { recursive: true });

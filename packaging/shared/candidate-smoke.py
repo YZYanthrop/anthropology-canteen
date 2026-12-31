@@ -169,7 +169,7 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--inspect-only", action="store_true")
     parser.add_argument("--release", action="store_true", help="Check published-with-limitations release markers")
-    parser.add_argument("--version", choices=["1.3.4"], default="1.3.4")
+    parser.add_argument("--version", choices=["1.3.4", "1.3.6"], default="1.3.4")
     parser.add_argument("--internal-validation", action="store_true", help="Check unpublished internal candidate, never release assets")
     parser.add_argument("--reissue", action="store_true", help="Check final 1.3.4-r1 prepared release bytes")
     args = parser.parse_args()
@@ -177,14 +177,17 @@ def main():
     require(not (args.internal_validation and args.release), "Internal validation cannot check or impersonate a release")
     require(not args.release or args.version == "1.3.4", "Release exception is scoped to v1.3.4")
     require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha), "Invalid source commit")
+    candidate = args.version == "1.3.6"
+    require(not candidate or args.internal_validation, "1.3.6 must have internal candidate markers")
+    full = args.reissue or candidate
     checks = []
     events = []
     sidecar = Path(str(args.zip) + ".sha256").read_text(encoding="utf-8-sig").strip()
     require(re.fullmatch(r"[0-9a-fA-F]{64}\s+\*?" + re.escape(args.zip.name), sidecar), "Invalid sidecar filename/format")
-    if args.reissue:
+    if full:
         with args.zip.open("rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        require(digest == sidecar.split()[0].lower(), "Reissue ZIP SHA256 mismatch")
+        require(digest == sidecar.split()[0].lower(), "ZIP SHA256 mismatch")
         checks.append("Final ZIP SHA256 matches original sidecar")
     else:
         checks.append("SHA sidecar filename/format only; digest not recomputed")
@@ -202,7 +205,7 @@ def main():
                 require(not stat.S_ISLNK(entry.external_attr >> 16), "Symlink in ZIP")
                 forbidden = re.compile(r"^(data|node_modules|\.git|\.cache|\.pnpm-store|\.next|\.vinext|\.wrangler|\.env.*|.*\.pid)$", re.I)
                 require(not any(forbidden.fullmatch(part) for part in path.parts[1:]), "Private/generated ZIP entry")
-                require(not re.search(r"anthropology-canteen-(data|settings|reminder-state)\.json$", entry.filename, re.I), "Private data file")
+                require(not re.search(r"anthropology-canteen-(data|settings|reminder-state|reminder-secret|reminder-scheduler)\.json(?:\.backup)?$", entry.filename, re.I), "Private data file")
                 target = destination.joinpath(*path.parts)
                 if entry.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -220,11 +223,14 @@ def main():
         metadata = json.loads((root / ("release.json" if args.release or args.reissue else "candidate.json")).read_text(encoding="utf-8-sig"))
         for key, value in {"version": args.version, "sourceCommit": args.source_sha, "platform": args.platform, "arch": args.arch, "status": "prepared-for-release" if args.reissue else "published-with-limitations" if args.release else "unpublished-candidate", "fullyVerified": False}.items():
             require(metadata.get(key) == value, "Candidate metadata mismatch: " + key)
-        if args.reissue:
+        if full:
             target = "Windows-x64" if args.platform == "win32" and args.arch == "x64" else "macOS-" + {"arm64": "Apple-Silicon-arm64", "x64": "Intel-x64"}[args.arch]
             require(args.platform != "win32" or args.arch == "x64", "Unsupported Windows architecture")
-            expected_root = "Anthropology-Canteen-" + target + "-v1.3.4-r1"
-            require(root.name == expected_root and args.zip.name == expected_root + ".zip", "Reissue root/filename mismatch")
+            expected_root = "Anthropology-Canteen-" + target + ("-v1.3.6-candidate" if candidate else "-v1.3.4-r1")
+            require(root.name == expected_root and args.zip.name == expected_root + ".zip", "Package root/filename mismatch")
+        if candidate:
+            require(set(metadata) == {"version", "sourceCommit", "platform", "arch", "fullyVerified", "status"}, "Unexpected candidate metadata")
+        if args.reissue:
             for key, value in {"releaseRevision": "r1", "artifactVersion": "1.3.4-r1", "verificationScope": "three-platform-limited-reissue"}.items():
                 require(metadata.get(key) == value, "Reissue metadata mismatch: " + key)
         warning = WARNING if not args.internal_validation else "macOS 候选版仅按本轮报告进行有限范围验收，尚未宣称完整原生认证或整个版本 Verified。升级前请保留旧版文件夹和资料备份。"
@@ -263,12 +269,12 @@ def main():
                 return traced_request(opener, base, path, token, body, events, phase, timeout=timeout)
 
             old_files = {}
-            for round_number in range(6 if args.reissue else 2):
+            for round_number in range(6 if full else 2):
                 if round_number == 2:
                     original_root = root
                     upgrade_parent = destination / "upgrade"
                     upgrade_parent.mkdir()
-                    old_root = upgrade_parent / root.name.removesuffix("-r1")
+                    old_root = upgrade_parent / (root.name.replace("-v1.3.6-candidate", "-v1.3.4-r1") if candidate else root.name.removesuffix("-r1"))
                     old_data = old_root / "data"
                     old_data.mkdir(parents=True)
                     old_value = json.loads((root / "data/anthropology-canteen-data.json").read_text(encoding="utf-8-sig"))
@@ -389,22 +395,22 @@ def main():
                                 process.kill()
                                 process.wait(timeout=10)
                         events.append({"phase": phase + ":shutdown", "childPID": process.pid, "exitCode": process.returncode})
-            if args.reissue:
+            if full:
                 explicit_root = destination / "explicit-import" / original_root.name
                 shutil.copytree(original_root, explicit_root, ignore=lambda _path, names: ["data"] if "data" in names else [])
                 subprocess.run([str(node), str(explicit_root / "tools/import-data.mjs"), "--source", str(old_data), "--target-root", str(explicit_root)], check=True, capture_output=True, timeout=30, creationflags=flags)
                 imported = json.loads((explicit_root / "data/anthropology-canteen-data.json").read_text(encoding="utf-8-sig"))
-                require(imported == old_value, "Explicit v1.3.4 to r1 import lost data fields")
+                require(imported == old_value, "Explicit v1.3.4 to tested version import lost data fields")
                 for filename in ("anthropology-canteen-settings.json", "anthropology-canteen-reminder-state.json"):
                     require((explicit_root / "data" / filename).read_bytes() == (old_data / filename).read_bytes(), "Explicit import lost companion: " + filename)
                 for file, original in old_files.items():
                     require(file.read_bytes() == original, "Explicit import changed old source")
-                checks += ["Old v1.3.4 to r1 automatic migration and explicit import; all subscription kinds/follow dates/read and saved states/settings/sent ledger preserved; old sources untouched; restart and nonempty-target protection", "Multiple-source newest-data selection and ambiguous reminder-identity manual-import prompt without overwriting current data"]
+                checks += ["Old v1.3.4 to tested version automatic migration and explicit import; all subscription kinds/follow dates/read and saved states/settings/sent ledger preserved; old sources untouched; restart and nonempty-target protection", "Multiple-source newest-data selection and ambiguous reminder-identity manual-import prompt without overwriting current data"]
             checks += ["Native embedded runtime", "Final ZIP server startup, local assets, blank schemas 8/3", "Synthetic saved-state persistence after restart"]
-    if args.reissue:
+    if full:
         with args.zip.open("rb") as handle:
             require(hashlib.file_digest(handle, "sha256").hexdigest() == digest, "Final ZIP bytes changed during acceptance")
-    report = {"evidenceCategory": "archive-inspection" if args.inspect_only else "unchanged-final-zip-black-box", "nativeRuntimeExecuted": not args.inspect_only, "releaseRevision": "r1" if args.reissue else None, "packageSHA256": digest if args.reissue else None, "sourceCommit": args.source_sha, "package": args.zip.name, "platform": args.platform, "arch": args.arch, "status": "limited-checks-passed", "checks": checks, "requestTimeline": events, "fullyVerified": False, "notCovered": ["OS launcher interaction", "Native scheduler/credential/recovery cases are separate acceptance reports", "Windows alternate administrator, task-read ACL denial and real UAC require separate native evidence", "Mail delivery and live providers"]}
+    report = {"evidenceCategory": "archive-inspection" if args.inspect_only else "unchanged-final-zip-black-box", "nativeRuntimeExecuted": not args.inspect_only, "releaseRevision": "r1" if args.reissue else None, "packageSHA256": digest if full else None, "sourceCommit": args.source_sha, "package": args.zip.name, "platform": args.platform, "arch": args.arch, "status": "limited-checks-passed", "checks": checks, "requestTimeline": events, "fullyVerified": False, "notCovered": ["OS launcher interaction", "Native scheduler/credential/recovery cases are separate acceptance reports", "Windows alternate administrator, task-read ACL denial and real UAC require separate native evidence", "Mail delivery and live providers"]}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False))

@@ -101,7 +101,7 @@ const DEFAULT_SUBSCRIPTIONS: Subscriptions = {
 };
 
 const CURATED_PROFILE_WORKS: Record<string, Omit<Article, "matches">[]> = {};
-const userAgent = "AnthropologyCanteen/1.3.4";
+const userAgent = "AnthropologyCanteen/1.3.6";
 
 function curatedWorks(scholar: Scholar) {
   return (CURATED_PROFILE_WORKS[scholar.label] || []).map((item) => ({

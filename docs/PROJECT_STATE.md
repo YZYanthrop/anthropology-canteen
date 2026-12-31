@@ -1,5 +1,9 @@
 # Anthropology Canteen project state
 
+## 1.3.6 候选准备中
+
+按[候选计划](plans/v1.3.6-candidate.md)从 d72bd13 新建独立工作区。版本 1.3.6，主资料、提醒状态和设置格式 8/2/3。保留已验证的 23 项修复，等待本轮独立原生记录。公开 v1.3.4 r1 和 main 不变。
+
 ## r1 发布后本地开发
 
 2026-12-28，[修复与重构](plans/r1-repair.md)完成本地验证，受测提交 192069f。lint、build、类型、Node 186、UI 51、修复回归 359、Edge 侧栏和两组性能测量通过。见[验收报告](handoffs/r1-repair-acceptance.md)。三平台原生与发布等待另行授权。当前进展以 [ACTIVE](work/ACTIVE.md)、[逐项矩阵](work/REPAIR.md)和[执行记录](handoffs/r1-repair.md)为准。原始审计保全于 cba4e88，基线回归为 dce67b2。保持 1.3.4 与数据版本 8/2/3，未合并、推送或发布。以下发布验证只适用于对应历史产物。

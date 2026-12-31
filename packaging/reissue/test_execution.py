@@ -56,6 +56,7 @@ class ExecutionTests(unittest.TestCase):
         for name in ["Execute native package and source-fault acceptance", "Independently clean and verify manifest-owned OS resources"]:
             step=workflow.split("- name: "+name,1)[1].split("      - name:",1)[0]
             self.assertIn("shell: python",step)
+            self.assertIn("CANDIDATE_RUNNER: ${{ runner.environment }}",step)
             self.assertNotIn("shell: bash",step)
         spec=importlib.util.spec_from_file_location("paths",Path(__file__).with_name("paths.py"))
         paths=importlib.util.module_from_spec(spec);spec.loader.exec_module(paths)
@@ -74,6 +75,11 @@ class ExecutionTests(unittest.TestCase):
         workflow=(root/".github/workflows/reissue-v134.yml").read_text()
         self.assertIn('"!v1.3.4-r1"',entry)
         self.assertIn('paths: [packaging/reissue/execution.json]',entry)
+        self.assertIn("branches: [" + x.BRANCH + "]", entry)
+        self.assertIn(" -Candidate -OutputDirectory",workflow)
+        self.assertIn(' "$R1_PACKAGES" --candidate',workflow)
+        self.assertNotIn(" -Reissue ",workflow)
+        self.assertNotIn(" --reissue",workflow)
         self.assertIn('uses: ./.github/workflows/reissue-v134.yml',entry)
         self.assertIn('on:\n  workflow_call:',workflow)
         self.assertNotIn('contents: write',workflow)

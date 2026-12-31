@@ -1,4 +1,4 @@
-"""Fresh Windows r1 package, native OS, and source-fault acceptance; never publication."""
+"""Fresh Windows candidate package, native OS, and source-fault acceptance; never publication."""
 import argparse
 import hashlib
 import importlib.util
@@ -101,7 +101,7 @@ def main():
     parser.add_argument("--cleanup-only", action="store_true")
     args = parser.parse_args()
     require(sys.platform == "win32", "Native Windows required")
-    require(os.environ.get("GITHUB_REF") == "refs/heads/codex/v1.3.4-reissue" and os.environ.get("GITHUB_REPOSITORY") == "YZYanthrop/anthropology-canteen", "Wrong execution branch/repository")
+    require(os.environ.get("GITHUB_REF") == "refs/heads/codex/v1.3.6-candidate" and os.environ.get("GITHUB_REPOSITORY") == "YZYanthrop/anthropology-canteen", "Wrong execution branch/repository")
     source, archive, scratch, reports = [p.resolve() for p in (args.source, args.package, args.scratch, args.reports)]
     require(re.fullmatch(r"[a-f0-9]{40}", args.product_sha), "Full product SHA required")
     if args.cleanup_only:
@@ -110,7 +110,7 @@ def main():
     require(not scratch.exists(), "Fresh scratch required")
     scratch.mkdir(parents=True)
     reports.mkdir(parents=True, exist_ok=True)
-    report = {"productSHA": args.product_sha, "testSHA": os.environ.get("GITHUB_SHA"), "releaseRevision": "r1", "version": "1.3.4", "platform": "win32", "arch": "x64", "environment": {"platform": platform.platform(), "runnerImage": os.environ.get("ImageVersion")}, "cases": [], "fullyVerified": False,
+    report = {"productSHA": args.product_sha, "testSHA": os.environ.get("GITHUB_SHA"), "internalValidation": True, "version": "1.3.6", "platform": "win32", "arch": "x64", "environment": {"platform": platform.platform(), "runnerImage": os.environ.get("ImageVersion")}, "cases": [], "fullyVerified": False,
               "notCovered": ["Alternate administrator", "Unsafe scheduler query ACL", "Real login/logout, sleep/wake, reboot", "Real email/provider calls"], "realUACCancellation": "separate coordinated local fixture required"}
     def add(cid, category, code, details):
         report["cases"].append({"id": cid, "category": category, "status": "pass" if code == 0 else "fail", "details": details})
@@ -125,8 +125,8 @@ def main():
         subprocess.run(["git", "-C", source, "diff", "--exit-code", "HEAD"], check=True, capture_output=True)
         digest = hashlib.file_digest(archive.open("rb"), "sha256").hexdigest()
         report["archive"] = {"name": archive.name, "sha256": digest, "size": archive.stat().st_size}
-        code = command([sys.executable, TOOLS / "shared/candidate-smoke.py", archive, "--reissue", "--platform", "win32", "--arch", "x64", "--source-sha", args.product_sha, "--report", reports / "package-black-box.json"], reports / "package-black-box.log", 360)
-        add("package.black-box-upgrade", "package-black-box", code, "Fresh unchanged ZIP; identity/privacy/page/save/restart and old v1.3.4 to r1 automatic + explicit import")
+        code = command([sys.executable, TOOLS / "shared/candidate-smoke.py", archive, "--internal-validation", "--version", "1.3.6", "--platform", "win32", "--arch", "x64", "--source-sha", args.product_sha, "--report", reports / "package-black-box.json"], reports / "package-black-box.log", 360)
+        add("package.black-box-upgrade", "package-black-box", code, "Fresh unchanged ZIP; identity/privacy/page/save/restart and v1.3.4 r1 to candidate automatic + explicit import")
         require(code == 0, "ZIP black-box baseline failed; do not proceed to OS mutations")
         package = helper.extract_zip(archive, scratch / "package")
         node = package / "runtime/node.exe"
@@ -160,7 +160,7 @@ def main():
         value = child("migration-interruption", [node, TOOLS / "macos/acceptance-v134/migration.mjs", "--source", source, "--scratch", scratch / "migration-interruption", "--report", reports / "migration-interruption.json", "--product-sha", args.product_sha, "--case", "B-process-interruption"])
         add("migration-interruption.final-cleanup", "harness-cleanup", 0 if value.get("cleanup", {}).get("status") == "pass" else 1, value.get("cleanup", {}))
         child("scheduler", [node, HERE / "scheduler.mjs", "--source", source, "--scratch", scratch / "scheduler", "--report", reports / "scheduler.json", "--product-sha", args.product_sha], 1500)
-        child("ui", [node, TOOLS / "macos/basic-acceptance/ui.mjs", "--package", package, "--scratch", scratch / "ui", "--report", reports / "ui.json", "--product-sha", args.product_sha, "--package-mode", "r1", "--platform", "win32"], 360)
+        child("ui", [node, TOOLS / "macos/basic-acceptance/ui.mjs", "--package", package, "--scratch", scratch / "ui", "--report", reports / "ui.json", "--product-sha", args.product_sha, "--package-mode", "candidate-136", "--platform", "win32"], 360)
         child("native-ui", [node, HERE / "native-ui.mjs", "--package", package, "--scratch", scratch / "native-ui", "--report", reports / "native-ui.json", "--product-sha", args.product_sha], 360)
         require(hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == digest, "ZIP bytes changed during acceptance")
     except Exception as error:

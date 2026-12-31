@@ -18,7 +18,8 @@ def main():
         checkout(source,args.product_sha)
         if args.product_sha!=os.environ.get("GITHUB_SHA"): raise ValueError("Shared baseline verification must execute at frozen S=T")
         node,pnpm,result["toolchain"]=tools(source)
-        checks=[("lint",[pnpm,"lint"]),("build",[pnpm,"build"]),("node",[node,"--test","tests/*.test.mjs"]),("ui",[pnpm,"test:ui"])]
+        checks=[("lint",[pnpm,"lint"]),("build",[pnpm,"build"]),("node",[node,"--test","tests/*.test.mjs"]),("ui",[pnpm,"test:ui"]),
+                ("typecheck",[pnpm,"typecheck"]),("repair",[pnpm,"test:repair"])]
         checks += [("tools-"+str(index),[sys.executable,"-B",path]) for index,path in enumerate([
             "packaging/reissue/test_execution.py", "packaging/macos/basic-acceptance/test_harness.py",
             "packaging/macos/basic-acceptance/test_reissue.py", "packaging/macos/acceptance-v134/test_harness.py",

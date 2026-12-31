@@ -16,9 +16,9 @@ SHA = "a" * 40
 
 
 class ReissueInspectorTests(unittest.TestCase):
-    def fixture(self, directory, platform="darwin", arch="arm64", *, changes=None, extra=None, root_name=None):
+    def fixture(self, directory, platform="darwin", arch="arm64", *, candidate=False, changes=None, extra=None, root_name=None):
         target = "Windows-x64" if platform == "win32" else "macOS-" + {"arm64": "Apple-Silicon-arm64", "x64": "Intel-x64"}[arch]
-        root = "Anthropology-Canteen-" + target + "-v1.3.4-r1"
+        root = "Anthropology-Canteen-" + target + ("-v1.3.6-candidate" if candidate else "-v1.3.4-r1")
         archive = directory / (root + ".zip")
         value = {"version": "1.3.4", "releaseRevision": "r1", "artifactVersion": "1.3.4-r1", "sourceCommit": SHA,
                  "platform": platform, "arch": arch, "status": "prepared-for-release", "fullyVerified": False,
@@ -30,6 +30,11 @@ class ReissueInspectorTests(unittest.TestCase):
         files["runtime/node.exe" if platform == "win32" else "runtime/bin/node"] = "NEVER EXECUTE THIS FIXTURE"
         if platform == "darwin":
             files.update({"Anthropology Canteen.command": "NOT EXECUTABLE", "tools/anthropology-canteen-keychain": "NOT EXECUTABLE"})
+        if candidate:
+            del files["release.json"], files["RELEASE-NOTICE.txt"]
+            meta = {"version": "1.3.6", "sourceCommit": SHA, "platform": platform, "arch": arch, "status": "unpublished-candidate", "fullyVerified": False}
+            files["candidate.json"] = json.dumps({**meta, **(changes or {})})
+            files["CANDIDATE-NOTICE.txt"] = (HERE / "CANDIDATE-NOTICE.txt").read_text(encoding="utf-8")
         files.update(extra or {})
         with zipfile.ZipFile(archive, "w") as z:
             for name, contents in files.items():
@@ -39,14 +44,30 @@ class ReissueInspectorTests(unittest.TestCase):
         Path(str(archive) + ".sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n", encoding="utf-8")
         return archive
 
-    def inspect(self, archive, platform="darwin", arch="arm64", *, extra=None, sha=SHA):
+    def inspect(self, archive, platform="darwin", arch="arm64", *, candidate=False, extra=None, sha=SHA):
         report = archive.parent / "report.json"
         if report.exists():
             report.unlink()
-        process = subprocess.run([sys.executable, "-B", str(HERE / "candidate-smoke.py"), str(archive), "--inspect-only", "--reissue",
+        process = subprocess.run([sys.executable, "-B", str(HERE / "candidate-smoke.py"), str(archive), "--inspect-only",
+            *(["--internal-validation", "--version", "1.3.6"] if candidate else ["--reissue"]),
             "--platform", platform, "--arch", arch, "--source-sha", sha, "--report", str(report), *(extra or [])],
             text=True, capture_output=True, encoding="utf-8")
         return process, report
+
+    def test_full_candidate_identity_and_privacy(self):
+        for platform, arch in [("win32", "x64"), ("darwin", "arm64"), ("darwin", "x64")]:
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                archive = self.fixture(Path(tmp), platform, arch, candidate=True)
+                proc, report = self.inspect(archive, platform, arch, candidate=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(report.read_text())["packageSHA256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        for patch in [{"changes":{"version":"1.3.5"}}, {"changes":{"releaseRevision":"r1"}}, {"changes":{"sourceCommit":"b"*40}},
+                      {"extra":{"release.json":"{}"}}, {"extra":{"data/private":"x"}}, {"root_name":"old"}]:
+            with self.subTest(patch=patch), tempfile.TemporaryDirectory() as tmp:
+                archive = self.fixture(Path(tmp), candidate=True, **patch)
+                proc, report = self.inspect(archive, candidate=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(report.exists())
 
     def test_all_three_native_identities_are_accepted_without_execution(self):
         for platform, arch in [("win32", "x64"), ("darwin", "arm64"), ("darwin", "x64")]:
