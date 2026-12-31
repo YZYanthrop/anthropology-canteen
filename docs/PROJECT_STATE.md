@@ -1,10 +1,12 @@
 # Anthropology Canteen project state
 
-## 1.3.6 候选准备中
+## 1.3.6 候选包已构建，正式发行待定
 
-按[候选计划](plans/v1.3.6-candidate.md)从 d72bd13 新建独立工作区。版本 1.3.6，主资料、提醒状态和设置格式 8/2/3。保留已验证的 23 项修复，等待本轮独立原生记录。公开 v1.3.4 r1 和 main 不变。
+按[候选计划](plans/v1.3.6-candidate.md)从 d72bd13 新建独立工作区。版本 1.3.6，主资料、提醒状态和设置格式 8/2/3。保留全部 23 项修复。公开 v1.3.4 r1 和 main 不变。
 
 首轮候选 99125ee 的[三平台验收](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/52973381930)失败，三份原包均不交付。修复启动器状态标识和迁移异常保留，修正 Windows 拒绝删除测试的 PowerShell 环境变量读取后，以同一新提交重新构建三端。原失败记录单独保存。
+
+[7c67d75 的原生运行](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/52979139837)在三个平台构建并检验同一提交，原运行因 Windows 离线测试混用资料目录未通过。[定向复验](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/53046290114)使用 4395a50 的测试工具、相同原包及独立空目录，补齐原失败项。共享检查 186 / 51 / 363，Windows 40 项必测，两种 Mac 各 73 项必测及完整 8 阶段启动检查通过。R04、R05 在三端均有原生任务、系统凭据和进程重启记录。真实 UAC 取消待补，macOS 空覆盖项及未测范围见[矩阵](handoffs/v1.3.6-verification.md)。[准备报告](handoffs/v1.3.6-readiness.md)记录交付与发行边界。保留候选分支，未合并、打标签或正式发布。
 
 ## r1 发布后本地开发
 

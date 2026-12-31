@@ -6,6 +6,8 @@
 
 仅在单独 Windows 原包复验时可设置 windowsSmokeOnly=true，需指定原始产品提交、已结束的构建运行及空的 macSuites。原包基础、ACL 前置、完整启动检查和独立清理缺一不可。复验的 selectedRequirementsPassed 不等于完整 40 项通过或正式发行授权。
 
+[候选原包验收已完成](handoffs/v1.3.6-readiness.md)。保留 `7c67d75` 的三个内部 ZIP 与各自摘要。需另行完成隔离账户真实 UAC 取消及明确发行授权，不能直接将带内部标识的候选 ZIP 改名发布。
+
 ## v1.3.4 r1 重新发行已完成
 
 2026-10-08：原Release399786176已重新公开；三平台同源 `9d17e4dd7480b571febbad52a2ef5db8a85930b1`，v1.3.4标签对象 `94b12bbfd071437f431bdbf8198867dfb84c691a`。
