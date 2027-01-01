@@ -2,6 +2,8 @@
 
 ## 1.3.6 正式发行准备
 
+[首轮预检 53090201391](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/53090201391)在 Windows 的迁移后整份保存收到 `DATA_CONFLICT`。共享校验、源码和两个 Mac 已通过。该次运行整体未通过，未建标签，所有产物均不用于发布。主分支 [CI 53090166077](https://github.com/YZYanthrop/anthropology-canteen/actions/runs/53090166077) 通过 Node 187、UI 51 和修复回归 364 项。修正 Windows 测试的时间戳转换后，PowerShell 7.6 和 5.1 均已通过同一原包的迁移、保存和重启复验。未改产品实现。
+
 2027-01-01，用户确认亲自在日用账户运行离线工具，并明确批准仅本版接受该结果。真实 UAC 新建和更新取消、旧任务保留及清理均有记录。独立账户隔离未覆盖。报告中的隔离勾选与实际不符，按用户更正记录。其余门槛不变，不在日用账户复测。
 
 从候选交接 `95a6fae` 建立发行分支。已对齐版本说明、三端下载示例及校验命令。包内文案提示 macOS 版未签名或公证。版本 1.3.6，数据格式 8/2/3。按[正式计划](plans/v1.3.6-release.md)从最终 main 提交预检，通过后以新标签重建，再核验公开下载。[发行交接](handoffs/v1.3.6-release-progress.md) · [版本说明](releases/v1.3.6.md)。以下为候选和旧版的历史状态。

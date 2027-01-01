@@ -148,6 +148,18 @@ test("Windows packaging is reproducible, private, and smoke-tested", async () =>
   assert.match(smoke, /retry neighboring-version migration/);
 });
 
+test("Windows migration smoke preserves exact timestamps through PUT and restart", async () => {
+  const smoke = await readFile(new URL("../packaging/windows/smoke-test.ps1", import.meta.url), "utf8");
+  const reader = smoke.slice(smoke.indexOf("function Get-SmokeSnapshot"), smoke.indexOf("function Invoke-JsonPut"));
+  assert.match(reader, /Invoke-WebRequest/);
+  assert.match(reader, /ConvertFrom-Json[^\n]*-DateKind String/);
+  assert.match(smoke, /\$Migrated = Get-SmokeSnapshot/);
+  assert.match(smoke, /\$Migrated\.savedAt -cne \$OriginalSaveTime/);
+  assert.match(smoke, /Invoke-JsonPut[^\n]*-Body \$Migrated/);
+  assert.match(smoke, /\$Persisted = Get-SmokeSnapshot/);
+  assert.match(smoke, /\$Persisted\.subscriptions\.scholar\[0\]\.followedAt -cne \$OriginalFollowTime/);
+});
+
 test("normal tags prepare all platform and source artifacts without publishing", async () => {
   const workflow = await readFile(
     new URL("../.github/workflows/portable-release.yml", import.meta.url),

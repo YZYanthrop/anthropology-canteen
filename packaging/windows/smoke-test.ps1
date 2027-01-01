@@ -100,6 +100,19 @@ function Start-TestServer {
   $script:ServerProcess = $Process
 }
 
+function Get-SmokeSnapshot {
+  param([Parameter(Mandatory = $true)][string]$Uri)
+  # PUT checks the exact savedAt string. PowerShell 7's automatic JSON date
+  # conversion can change ".000Z" to "Z" even with no intervening save.
+  $Response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -TimeoutSec 10 `
+    -Headers @{ "X-Anthropology-Canteen-Session" = $script:SessionToken }
+  if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey("DateKind")) {
+    return ConvertFrom-Json -InputObject $Response.Content -DateKind String
+  }
+  # Windows PowerShell 5.1 already preserves ISO date strings.
+  return ConvertFrom-Json -InputObject $Response.Content
+}
+
 function Invoke-JsonPut {
   param(
     [Parameter(Mandatory = $true)][string]$Uri,
@@ -390,18 +403,20 @@ try {
       $Blank.subscriptions.keyword.Count -ne 0) {
     throw "The first local-data response is not a blank version 8 structure."
   }
+  $OriginalSaveTime = "2026-08-17T00:00:00.000Z"
+  $OriginalFollowTime = "2026-08-01T00:00:00.000Z"
   $SiblingRoot = Join-Path $ExtractDirectory "Anthropology-Canteen-Windows-x64-v1.2.0"
   $SiblingData = Join-Path $SiblingRoot "data"
   New-Item -ItemType Directory -Path $SiblingData -Force | Out-Null
   [ordered]@{
     version = 7
-    savedAt = "2026-08-17T00:00:00.000Z"
+    savedAt = $OriginalSaveTime
     subscriptions = [ordered]@{
       journal = @()
       scholar = @([ordered]@{
         label = "Migration Test Scholar"
         subscriptionId = "migration-test-scholar"
-        followedAt = "2026-08-01T00:00:00.000Z"
+        followedAt = $OriginalFollowTime
       })
       keyword = @()
     }
@@ -412,27 +427,33 @@ try {
   } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (
     Join-Path $SiblingData "anthropology-canteen-data.json"
   ) -Encoding UTF8
-  $Migrated = Invoke-RestMethod -UseBasicParsing -Uri "$BaseUrl/api/local-data" `
-    -Headers @{ "X-Anthropology-Canteen-Session" = $script:SessionToken }
+  $Migrated = Get-SmokeSnapshot -Uri "$BaseUrl/api/local-data"
   if ($Migrated.subscriptions.scholar.Count -ne 1 -or
       $Migrated.subscriptions.scholar[0].label -ne "Migration Test Scholar") {
     throw "An already-created blank data file did not retry neighboring-version migration."
   }
+  if ($Migrated.savedAt -isnot [string] -or $Migrated.savedAt -cne $OriginalSaveTime -or
+      $Migrated.subscriptions.scholar[0].followedAt -isnot [string] -or
+      $Migrated.subscriptions.scholar[0].followedAt -cne $OriginalFollowTime) {
+    throw "Migration or JSON decoding changed an original timestamp."
+  }
   Remove-OwnedFolder $SiblingRoot
-  $Blank = $Migrated
-  $Blank.states | Add-Member -NotePropertyName "smoke-record" `
+  $Migrated.states | Add-Member -NotePropertyName "smoke-record" `
     -NotePropertyValue ([pscustomobject]@{ saved = $true }) -Force
-  $Saved = Invoke-JsonPut -Uri "$BaseUrl/api/local-data" -Body $Blank
+  $Saved = Invoke-JsonPut -Uri "$BaseUrl/api/local-data" -Body $Migrated
   if (-not $Saved.states.'smoke-record'.saved) { throw "Local-data PUT failed." }
   Stop-TestProcess
 
   Start-TestServer -Node $Node -Server $Server -Port $Port
   Wait-Ready -BaseUrl $BaseUrl
-  $Persisted = Invoke-RestMethod -UseBasicParsing -Uri "$BaseUrl/api/local-data" `
-    -Headers @{ "X-Anthropology-Canteen-Session" = $script:SessionToken }
-  if (-not $Persisted.states.'smoke-record'.saved) {
+  $Persisted = Get-SmokeSnapshot -Uri "$BaseUrl/api/local-data"
+  if (-not $Persisted.states.'smoke-record'.saved -or
+      $Persisted.subscriptions.scholar.Count -ne 1 -or
+      $Persisted.subscriptions.scholar[0].subscriptionId -cne "migration-test-scholar" -or
+      $Persisted.subscriptions.scholar[0].followedAt -cne $OriginalFollowTime) {
     throw "Local data did not persist after restart."
   }
+  Write-Output "Migrated timestamps, save and restart passed."
   Stop-TestProcess
 
   $ImportSource = Join-Path $TemporaryRoot "old-data"

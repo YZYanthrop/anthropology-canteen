@@ -21,7 +21,7 @@ Last updated: 2027-01-01
 
 ## Current work
 
-1.3.6 [正式发行](plans/v1.3.6-release.md)准备中。用户批准按门槛依次合并、预检、打新标签和发布。Windows 真实 UAC 取消和清理已核验，仅本次获准接受日用账户的结果，独立账户隔离未覆盖。
+1.3.6 [正式发行](plans/v1.3.6-release.md)已合入 main。首轮预检因 Windows 测试转换时间戳失败，未建标签。已修正测试，需完整复验。用户批准按门槛依次合并、预检、打新标签和发布。Windows 真实 UAC 取消和清理已核验，仅本次获准接受日用账户的结果，独立账户隔离未覆盖。
 候选源码 `7c67d75`，Windows 40 项，两种 Mac 各 73 项必测通过。三端另测真实调度和合成凭据的进程重启。正式包需从通过预检的同一提交打标签重建。
 [正式发行进展](handoffs/v1.3.6-release-progress.md) · [验收矩阵](handoffs/v1.3.6-verification.md) · [当前工作](work/ACTIVE.md)。
 
