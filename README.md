@@ -2,15 +2,15 @@
 
 Anthropology Canteen 是在自己电脑上运行的人类学研究追踪工具。它不需要账号、云数据库，也不需要单独安装 Node.js（便携包自带的运行环境）；关注记录和设置保存在解压后的程序文件夹内。Windows 64 位、macOS Apple Silicon 和 macOS Intel 均有便携包。
 
-当前正式版本为 [Anthropology Canteen v1.3.4 r1](https://github.com/YZYanthrop/anthropology-canteen/releases/tag/v1.3.4)。三个平台的下载包均来自同一份源码。请保留旧版文件夹和资料备份，确认升级后能正常打开和保存资料再处理旧版。
+请从 [最新正式发行页](https://github.com/YZYanthrop/anthropology-canteen/releases/latest) 下载与电脑匹配的便携包。以下是 [v1.3.6 的更新与迁移说明](docs/releases/v1.3.6.md)，请以发行页显示的版本和附件为准。升级前保留旧版文件夹和一份完整的资料备份。
 
-Windows x64、macOS Apple Silicon 和 Intel 的 r1 原包均已完成有限原生验收，包含启动、保存、重启和空白包隐私检查。Windows 还验证了已有任务时取消授权。另一管理员身份、部分权限限制、Mac 的 Finder 和 Gatekeeper、整机重启及真实邮件收发等仍待验证。macOS 包尚未签名或公证。
+macOS 包未签名或公证。Windows 提醒任务在需要时请求系统权限。真实取消操作使用了合成资料和临时任务，未覆盖独立账户隔离或另一个管理员身份。其他限制见版本说明。
 
-详见 [r1 下载文件与发布说明](docs/handoffs/v1.3.4-r1-release.md) 和 [逐项验收结果](docs/handoffs/v1.3.4-r1-verification.md)。[最初的 v1.3.4 说明](docs/releases/v1.3.4.md)记录修订前的情况。此分支后续的本地修复尚未发布。
+旧版资料可查阅 [v1.3.4 r1 下载清单](docs/handoffs/v1.3.4-r1-release.md) 和 [对应验收记录](docs/handoffs/v1.3.4-r1-verification.md)。
 
 ## 第一次使用：4 步开始
 
-1. 打开 [v1.3.4 正式下载页](https://github.com/YZYanthrop/anthropology-canteen/releases/tag/v1.3.4)。
+1. 打开 [正式下载页](https://github.com/YZYanthrop/anthropology-canteen/releases/latest)。
 2. 根据电脑类型下载下方三个 ZIP（压缩包）之一。
 3. 在文件管理器中把 ZIP 完整解压到一个独立文件夹。
 4. 运行对应系统的推荐启动器：
@@ -19,23 +19,23 @@ Windows x64、macOS Apple Silicon 和 Intel 的 r1 原包均已完成有限原�
 
 不要在 ZIP 预览窗口内双击启动文件。不要只复制其中一个启动文件；运行时需要保留完整的解压文件夹。
 
-## 选择正确的 v1.3.4 r1 下载包
+## 选择正确的 v1.3.6 下载包
 
 ### Windows 64 位电脑
 
-下载：`Anthropology-Canteen-Windows-x64-v1.3.4-r1.zip`
+下载：`Anthropology-Canteen-Windows-x64-v1.3.6.zip`
 
 这是面向 64 位 Windows 的便携包。
 
 ### M1、M2、M3、M4 等 Apple 芯片 Mac
 
-下载：`Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4-r1.zip`
+下载：`Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.6.zip`
 
 这类 Mac 在“关于本机”中会显示 Apple M 系列“芯片”。
 
 ### Intel 处理器 Mac
 
-下载：`Anthropology-Canteen-macOS-Intel-x64-v1.3.4-r1.zip`
+下载：`Anthropology-Canteen-macOS-Intel-x64-v1.3.6.zip`
 
 如果不确定 Mac 类型，请打开“ → 关于本机”。看到“芯片：Apple M…”时选择 Apple Silicon arm64；看到“处理器：Intel…”时选择 Intel x64。
 
@@ -71,7 +71,7 @@ Windows 便携包支持 64 位 Windows 10 或更新版本。
 
 ## macOS：启动与诊断
 
-v1.3.4 的 macOS 便携包最低支持 macOS 13.5。Apple Silicon 和 Intel 包都未签名、未公证。
+v1.3.6 的 macOS 便携包最低支持 macOS 13.5。Apple Silicon 和 Intel 包都未签名、未公证。
 
 ### 正常启动
 
@@ -93,14 +93,15 @@ Terminal 可能短暂出现；浏览器打开后不需要一直保留它。如�
 
 ## 关闭应用
 
-关闭所有 Anthropology Canteen 浏览器页面后，后台程序通常会在约 8 秒内停止。下次使用时，重新运行所属平台的推荐启动器即可。
+关闭所有 Anthropology Canteen 浏览器页面后，后台程序会等待正在进行的保存和提醒操作完成，通常再过约 8 秒停止。下次使用时，重新运行所属平台的推荐启动器即可。
 
-## v1.3.4 有什么新变化
+## v1.3.6 有什么新变化
 
-- 后台提醒更新失败时恢复原任务及记录；恢复未完成会明确提示。
-- 资料迁移失败时区分已恢复与恢复未完成，保留备份和恢复材料。
-- 后台状态区分已开启、已停用、需要更新、任务不存在和无法核对，不自动重新开启停用任务。
-- 寻找旧版本失败不影响读取当前正常资料，不用空白文件覆盖已有资料。
+- 更新时保留完整关注名单，逐项标出未能检查的来源，区分同名学者和期刊。
+- 读取失败时暂停自动保存。多页编辑出现冲突时，可以单独处理有冲突的记录。
+- 保护唯一备份，迁移中断时保留恢复记录。启动器能正确识别已启动的本地服务。
+- 邮件摘要合并重复成果。上次投递结果不明时会暂停重发，请先核对收件箱。
+- 长摘要分段翻译，全文完成后才保存。列表支持折叠和键盘操作。
 
 完整版本记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -118,9 +119,9 @@ Terminal 可能短暂出现；浏览器打开后不需要一直保留它。如�
 
 ## 更新旧版本且保留数据
 
-1. 关闭旧版的全部 Anthropology Canteen 页面。
-2. 等待约 10 秒，让旧版后台程序退出。
-3. 把 v1.3.4 ZIP 解压到新的独立文件夹，不要覆盖旧版文件夹。
+1. 确认资料已保存，核对未决投递，然后关闭旧版的全部 Anthropology Canteen 页面。
+2. 等待旧版后台程序退出，备份整个旧版文件夹。
+3. 把 v1.3.6 ZIP 解压到新的独立文件夹，不要覆盖旧版文件夹。
 4. 启动新版，让它优先尝试从旁边的旧版文件夹自动迁移数据。
 5. 核对关注项、收藏、忽略状态、翻译、API Key、邮件提醒设置、授权码状态和上次发送记录。
 6. 确认新版数据完整后，再决定是否删除旧版文件夹。
@@ -147,7 +148,7 @@ Terminal 可能短暂出现；浏览器打开后不需要一直保留它。如�
 
 ## 重要：保护自己的数据
 
-> 从 v1.3.4 Release 下载的三个正式便携包 ZIP 都是空白分享包，不含个人关注记录、API Key、邮件地址、提醒状态或授权码。分享给别人时，请发送原始便携包 ZIP，不要发送自己已经运行过的文件夹。
+> 从 v1.3.6 Release 下载的三个正式便携包 ZIP 都是空白分享包，不含个人关注记录、API Key、邮件地址、提醒状态或授权码。分享给别人时，请发送原始便携包 ZIP，不要发送自己已经运行过的文件夹。
 
 - 第一次运行后，解压文件夹中会出现 `data/`。它可能包含关注记录、收藏、忽略状态、翻译、API Key、邮件提醒设置和提醒历史。
 - Windows 的 `data/` 还可能包含由 DPAPI 加密的邮件授权码。DPAPI 是 Windows 自带的、与用户账户绑定的加密方式；其密文不能当作可在任意 Windows 账户或电脑上直接使用的密码备份。
@@ -177,7 +178,7 @@ Terminal 可能短暂出现；浏览器打开后不需要一直保留它。如�
 
 ### 浏览器打开了旧版本
 
-关闭所有 Anthropology Canteen 页面，等待约 10 秒，然后从 v1.3.4 的新文件夹重新启动。启动器会核对程序文件夹，并在旧副本仍占用端口时尝试其他本地端口；若仍不正确，请运行所属平台的诊断启动器。
+关闭所有 Anthropology Canteen 页面，等待约 10 秒，然后从 v1.3.6 的新文件夹重新启动。启动器会核对程序文件夹，并在旧副本仍占用端口时尝试其他本地端口；若仍不正确，请运行所属平台的诊断启动器。
 
 ### macOS 提示无法验证开发者
 
@@ -216,9 +217,9 @@ SMTP 是邮箱的发信服务器设置。邮件提醒是可选的本机功能：
 
 普通使用者不需要直接打开或编辑这些文件。它们位于解压文件夹的 `data/` 中；下方的 schema 指数据文件的格式版本：
 
-- `anthropology-canteen-data.json`：关注、文章状态、翻译和缓存；v1.3.4 使用主数据格式 8。
-- `anthropology-canteen-settings.json`：API Key 和提醒配置；v1.3.4 使用设置格式 3。
-- `anthropology-canteen-reminder-state.json`：提醒基线、待发送记录和发送历史；v1.3.4 使用提醒状态格式 2。
+- `anthropology-canteen-data.json`：关注、文章状态、翻译和缓存；v1.3.6 使用主数据格式 8。
+- `anthropology-canteen-settings.json`：API Key 和提醒配置；v1.3.6 使用设置格式 3。
+- `anthropology-canteen-reminder-state.json`：提醒基线、待发送记录和发送历史；v1.3.6 使用提醒状态格式 2。
 - `anthropology-canteen-reminder-secret.json`：仅 Windows 使用的 DPAPI 加密授权码文件。
 
 自动迁移和事务式导入会验证受支持的数据格式，并尽量保留关注日期、收藏、已读、忽略、翻译、API Key、提醒设置、提醒发送记录和 Windows 加密授权码。自动迁移只从同一个旧版文件夹取这些资料，不会把多个旧版本拼在一起。请在确认新版内容无误之前保留旧版文件夹。
@@ -230,14 +231,14 @@ SHA-256 是文件的数字摘要，可用于检查下载是否完整。每个正
 Windows PowerShell 示例：
 
 ```powershell
-Get-FileHash ".\Anthropology-Canteen-Windows-x64-v1.3.4-r1.zip" -Algorithm SHA256
+Get-FileHash ".\Anthropology-Canteen-Windows-x64-v1.3.6.zip" -Algorithm SHA256
 ```
 
 macOS Terminal 示例：
 
 ```bash
-shasum -a 256 "Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.4-r1.zip"
-shasum -a 256 "Anthropology-Canteen-macOS-Intel-x64-v1.3.4-r1.zip"
+shasum -a 256 "Anthropology-Canteen-macOS-Apple-Silicon-arm64-v1.3.6.zip"
+shasum -a 256 "Anthropology-Canteen-macOS-Intel-x64-v1.3.6.zip"
 ```
 
 把命令显示的 64 位摘要与相应 `.sha256` 文件中的摘要比较即可。

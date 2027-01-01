@@ -21,10 +21,9 @@ Last updated: 2027-01-01
 
 ## Current work
 
-1.3.6 [正式发行](plans/v1.3.6-release.md)获条件授权。独立发行分支以真实 Windows UAC 取消和清理为首个未通过门槛，尚未合并或发布。
-候选包在 `codex/v1.3.6-candidate` 完成三平台自动验收，源码 `7c67d75`，尚未发布。
-Windows 40 项，两种 Mac 各 73 项必测通过。三端另测真实调度和合成凭据的进程重启。Windows 真实 UAC 取消等人工项待验。
-[发布准备](handoffs/v1.3.6-readiness.md) · [验收矩阵](handoffs/v1.3.6-verification.md) · [当前工作](work/ACTIVE.md)。
+1.3.6 [正式发行](plans/v1.3.6-release.md)准备中。用户批准按门槛依次合并、预检、打新标签和发布。Windows 真实 UAC 取消和清理已核验，仅本次获准接受日用账户的结果，独立账户隔离未覆盖。
+候选源码 `7c67d75`，Windows 40 项，两种 Mac 各 73 项必测通过。三端另测真实调度和合成凭据的进程重启。正式包需从通过预检的同一提交打标签重建。
+[正式发行进展](handoffs/v1.3.6-release-progress.md) · [验收矩阵](handoffs/v1.3.6-verification.md) · [当前工作](work/ACTIVE.md)。
 
 ## Previous release
 
